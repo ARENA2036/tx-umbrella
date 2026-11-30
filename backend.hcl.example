@@ -1,0 +1,4 @@
+# Copy to backend.hcl (git-ignored), then: terraform init -backend-config=backend.hcl
+config_path    = "~/.kube/config"   # path to the kubeconfig of the target cluster
+config_context = "alpha"
+namespace      = "default"

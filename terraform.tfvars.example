@@ -1,0 +1,10 @@
+# Optional overrides. Copy to terraform.tfvars (git-ignored).
+# Do NOT put argocd_oidc_client_secret here; set it as an environment variable:
+#   PowerShell:  $env:TF_VAR_argocd_oidc_client_secret = '<secret>'
+
+# kubeconfig_path      = "~/.kube/<cluster>.yaml"   # also used by vault-bootstrap.ps1 / vault-oidc.ps1
+# kube_context         = "alpha"
+# argocd_chart_version = "10.9.6"
+# vault_chart_version  = "0.34.1"
+# argocd_values_file   = "values/argocd-txcd.yaml"
+# vault_values_file    = "values/vault-txcd.yaml"

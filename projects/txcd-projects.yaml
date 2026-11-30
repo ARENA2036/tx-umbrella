@@ -1,0 +1,99 @@
+# AppProjects for the txcd Argo CD (argocd-txcd namespace, Keycloak B groups).
+# Moved here from argocd/argocd/scripts/argo-projects.yaml (main argocd instance).
+# Apply: kubectl apply -f vii-txcd/infra/argocd/projects/txcd-projects.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: agentic-dataspace
+  namespace: argocd-txcd
+spec:
+  description: Project space for agentic-dataspace work session
+  destinations:
+    - namespace: agentic-dataspace
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRoleBinding'
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRole'
+  sourceRepos:
+    - '*'
+  roles:
+    - name: developer
+      description: Developer privileges for agentic-dataspace team
+      groups:
+        - argocd-agentic-dataspace
+        - argocd-ads-1
+        - argocd-ads-2
+      policies:
+        - p, proj:agentic-dataspace:developer, applications, *, agentic-dataspace/*, allow
+        - p, proj:agentic-dataspace:developer, exec, *, agentic-dataspace/*, allow
+        - p, proj:agentic-dataspace:developer, logs, get, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-1:developer, applications, *, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-1:developer, exec, *, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-1:developer, logs, get, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-2:developer, applications, *, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-2:developer, exec, *, agentic-dataspace/*, allow
+        - p, proj:argocd-ads-2:developer, logs, get, agentic-dataspace/*, allow
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: gen-ai
+  namespace: argocd-txcd
+spec:
+  description: Project space for gen-ai work session
+  destinations:
+    - namespace: gen-ai
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRoleBinding'
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRole'
+  sourceRepos:
+    - '*'
+  roles:
+    - name: developer
+      description: Developer privileges for gen-ai team
+      groups:
+        - argocd-gen-ai
+      policies:
+        - p, proj:gen-ai:developer, applications, *, gen-ai/*, allow
+        - p, proj:gen-ai:developer, exec, *, gen-ai/*, allow
+        - p, proj:gen-ai:developer, logs, get, gen-ai/*, allow
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: test-dev
+  namespace: argocd-txcd
+spec:
+  description: Project space for test-dev work session
+  destinations:
+    - namespace: test-dev
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRoleBinding'
+    - group: 'rbac.authorization.k8s.io'
+      kind: 'ClusterRole'
+  sourceRepos:
+    - '*'
+  roles:
+    - name: developer
+      description: Developer privileges for test-dev team
+      groups:
+        - argocd-test-dev
+        - argocd-testdev-1
+        - argocd-testdev-2
+      policies:
+        - p, proj:test-dev:developer, applications, *, test-dev/*, allow
+        - p, proj:test-dev:developer, exec, *, test-dev/*, allow
+        - p, proj:test-dev:developer, logs, get, test-dev/*, allow
+        - p, proj:argocd-testdev-1:developer, applications, *, test-dev/*, allow
+        - p, proj:argocd-testdev-1:developer, exec, *, test-dev/*, allow
+        - p, proj:argocd-testdev-1:developer, logs, get, test-dev/*, allow
+        - p, proj:argocd-testdev-2:developer, applications, *, test-dev/*, allow
+        - p, proj:argocd-testdev-2:developer, exec, *, test-dev/*, allow
+        - p, proj:argocd-testdev-2:developer, logs, get, test-dev/*, allow

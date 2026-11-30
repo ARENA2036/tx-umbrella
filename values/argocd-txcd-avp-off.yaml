@@ -1,0 +1,16 @@
+# values/argocd-txcd-avp-off.yaml - switches the Argo CD Vault Plugin (AVP) OFF.
+# Terraform adds this file after values/argocd-txcd.yaml when enable_avp = false (default).
+# Helm replaces lists instead of merging them, so these empty lists drop the AVP pieces from
+# the repo-server; the full AVP config stays untouched in values/argocd-txcd.yaml.
+# Result: no plugin in the repo-server, Argo CD's default detection (Helm/Kustomize/Directory)
+# in the New App form.
+# Turn AVP back on: set enable_avp = true (terraform.tfvars or TF_VAR_enable_avp) and deploy.
+
+configs:
+  cmp:
+    create: false          # no argocd-cmp-cm (plugin definition argocd-vault-plugin-helm-args)
+
+repoServer:
+  extraContainers: []      # avp-helm sidecar (cmp-server)
+  initContainers: []       # install-cmp-wget, download-avp
+  volumes: []              # argocd-cmp-cm, custom-tools, avp-tmp, avp-helm-tmp
