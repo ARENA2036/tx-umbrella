@@ -1,4 +1,9 @@
+# ads-1-edc (BPNL000000000NPH). Loaded after common.yaml.
 fullnameOverride: ads-1-edc
+
+install:
+  postgresql: true
+  vault: false
 
 participant:
   id: "did:web:identityhub.test.tractus-x.com:BPNL000000000NPH"
@@ -15,6 +20,11 @@ dcp:
 controlplane:
   url:
     protocol: http://ads-1-edc-controlplane.agentic-dataspace.svc.cluster.local:8084
+  endpoints:
+    management:
+      authKeySecretRef:
+        name: "ads-1-edc-auth"
+        key: management-api-key
   env:
     TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000nph"
     TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000nph"
@@ -22,6 +32,47 @@ controlplane:
 dataplane:
   url:
     public: http://ads-1-edc-dataplane.agentic-dataspace.svc.cluster.local:8081/api/public
+  endpoints:
+    proxy:
+      authKeySecretRef:
+        name: "ads-1-edc-proxy"
+        key: proxy-api-key
   env:
     TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000nph"
     TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000nph"
+
+postgresql:
+  auth:
+    username: postgres
+    database: postgres
+    password: ""
+    existingSecret: "ads-1-edc-db-admin"
+    secretKeys:
+      adminPasswordKey: postgres-password
+
+  customUser:
+    name: edc
+    database: edc
+    password: ""
+    existingSecret: "ads-1-edc-db-user"
+    secretKeys:
+      name: CUSTOM_USER
+      database: CUSTOM_DB
+      password: CUSTOM_PASSWORD
+
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClass: premium-perf1-stackit
+
+vault:
+  hashicorp:
+    url: "https://vault-txcd.test.tractus-x.com"
+    token: "from-secret-ref"
+    tokenSecretRef:
+      name: "ads-1-edc-vault-token"
+      key: token
+    paths:
+      secret: /v1/agentic-dataspace
+      health: /v1/sys/health
+      folder: "ads-1-edc/runtime"

@@ -1,3 +1,4 @@
+# Shared by both ADS connectors. Loaded first; ads-N.yaml overrides.
 install:
   postgresql: false
   vault: false
@@ -23,3 +24,9 @@ dataplane:
   image:
     repository: tractusx/edc-dataplane-hashicorp-vault
     tag: "0.13.0"
+
+  token:
+    signer:
+      privatekey_alias: tokenSignerPrivateKey
+    verifier:
+      publickey_alias: tokenSignerPublicKey

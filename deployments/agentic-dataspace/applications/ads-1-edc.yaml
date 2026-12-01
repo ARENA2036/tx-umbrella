@@ -17,10 +17,6 @@ spec:
       releaseName: ads-1-edc
       valueFiles:
         - ../../values/common.yaml
-        - ../../values/token-signing.yaml
-        - ../../values/database-1.yaml
-        - ../../values/auth-1.yaml
-        - ../../values/vault-1.yaml
         - ../../values/ads-1.yaml
   destination:
     server: https://kubernetes.default.svc

@@ -1,6 +1,0 @@
-dataplane:
-  token:
-    signer:
-      privatekey_alias: tokenSignerPrivateKey
-    verifier:
-      publickey_alias: tokenSignerPublicKey
