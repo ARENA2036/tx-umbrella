@@ -9,6 +9,7 @@ ArgoCD source for the two Agentic Dataspace (ADS) Tractus-X EDC connectors on th
 | `applications/` | ArgoCD Applications `ads-1-edc`, `ads-2-edc` (namespace `argocd-txcd`, AppProject `agentic-dataspace`, manual sync). |
 | `manifests/` | NetworkPolicies in `txcd-portal` (IdentityHub, BDRS). Applied with kubectl, outside the AppProject. |
 | `policies/` | Vault ACL policies of the connector tokens on vault-txcd (entered through the Vault GUI). |
+| `onboarding/` | ArgoCD Application `ads-onboarding` (automated sync): ConfigMap `ads-deg-approvals` (approved BPNs), CronJob `ads-deg-issuance` (DataExchangeGovernanceCredential for approved BPNs), CronJob `ads-vault-check` (hourly Vault token/policy guard). |
 
 | Connector | BPN | Vault folder (KV v2 mount `agentic-dataspace`) | Token Secret |
 |-----------|-----|-----------------------------------------------|--------------|
