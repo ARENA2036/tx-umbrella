@@ -1,0 +1,109 @@
+# Automatic DataExchangeGovernanceCredential issuance for the ADS participants listed in BPNS (txcd-portal).
+#
+# tx-edc requests MembershipCredential, DataExchangeGovernanceCredential and BpnCredential on every DSP 2025-1 call;
+# the Portal only issues Membership and BPN, so new connectors fail DCP with "Number of requested credentials does not
+# match the number of returned credentials". Every 10 minutes this CronJob requests the missing DEG credential for
+# each BPN in BPNS whose participant already holds an ISSUED MembershipCredential from our issuer.
+# Onboard a new ADS participant: add its BPN to BPNS, commit, apply.
+#
+# Same request as charts/alpha/templates/deg-issuance.yaml (tx-umbrella): DCP credential request through the
+# IdentityHub Identity API with the Portal's admin key, definition dataExchangeGovernanceCredential-id, holderPid
+# <ctx>-dataexchangegovernancecredential (a new suffix only when the previous request ended ISSUED/ERROR/REJECTED).
+# Idempotent: participants with a usable DEG are skipped.
+#
+# Apply:    kubectl -n txcd-portal apply -f deg-auto-issuance.yaml
+# Run now:  kubectl -n txcd-portal create job deg-auto-issuance-now --from=cronjob/deg-auto-issuance
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: deg-auto-issuance
+  namespace: txcd-portal
+  labels:
+    app.kubernetes.io/name: deg-auto-issuance
+    app.kubernetes.io/part-of: alpha
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 540
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: deg-auto-issuance
+            app.kubernetes.io/part-of: alpha
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: issue
+              image: "docker.io/alpine/k8s:1.31.3@sha256:7f485a380b3b890b8f4d0de63e242b79db728ef1e0fc5ae30d30cbe5f9e2d242"
+              env:
+                - {name: IH, value: "http://identityhub:8082/api/identity"}
+                - {name: ISSUER_DID, value: "did:web:issuer.test.tractus-x.com:BPNL00000003CRHK"}
+                - {name: DEF_ID, value: "dataExchangeGovernanceCredential-id"}
+                # ADS participants (space separated BPNLs); IdentityHub participantContextId = lower-case BPN
+                - {name: BPNS, value: "BPNL000000000NPH BPNL000000000OOS"}
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  T=DataExchangeGovernanceCredential
+                  printf 'x-api-key: %s\n' "$(cat /keys/identityhub-api-key)" > /work/h
+                  # 0 = participant $1 holds a usable credential of type $2 (ISSUED, our issuer, not expired), 1 = not
+                  has() {
+                    curl -sSf --max-time 30 -H @/work/h -o /work/c "$IH/v1alpha/participants/$1/credentials?type=$2" \
+                      || { echo "WARN $1: credential lookup failed"; return 1; }
+                    jq -e --arg i "$ISSUER_DID" --arg t "$2" 'type == "array" and any(.[];
+                        .state == 500 and .issuerId == $i
+                        and ((.verifiableCredential.credential.type // []) | index($t) != null)
+                        and ((.verifiableCredential.credential.expirationDate // "9999-12-31T00:00:00Z")
+                             | sub("\\.[0-9]+"; "") | fromdateiso8601) > now)' /work/c >/dev/null
+                  }
+                  for b in $BPNS; do echo "$b" | tr 'A-Z' 'a-z'; done > /work/ids
+                  echo "participants: $(tr '\n' ' ' < /work/ids)"
+                  fail=0; pending=""
+                  while read -r ctx; do
+                    has "$ctx" MembershipCredential || { echo "skip $ctx: not onboarded (no issued MembershipCredential)"; continue; }
+                    if has "$ctx" "$T"; then echo "ok   $ctx: $T present"; continue; fi
+                    PID="$ctx-dataexchangegovernancecredential"
+                    st=$(curl -sS --max-time 30 -H @/work/h "$IH/v1alpha/participants/$ctx/credentials/request/$PID" \
+                         | jq -r 'if type == "object" then (.status // "") else "" end' 2>/dev/null || true)
+                    case "$st" in
+                      "") ;;
+                      ISSUED|ERROR|REJECTED) PID="$PID-$(date +%s)" ;;
+                      *) echo "wait $ctx: request $PID is $st"; pending="$pending $ctx"; continue ;;
+                    esac
+                    jq -n --arg i "$ISSUER_DID" --arg p "$PID" --arg d "$DEF_ID" --arg t "$T" \
+                      '{issuerDid: $i, holderPid: $p, credentials: [{id: $d, type: $t, format: "VC1_0_JWT"}]}' > /work/b
+                    code=$(curl -sS -o /work/r -w '%{http_code}' --max-time 30 -X POST -H @/work/h \
+                      -H 'Content-Type: application/json' --data-binary @/work/b \
+                      "$IH/v1alpha/participants/$ctx/credentials/request") || code=000
+                    case "$code" in
+                      2??|409) echo "req  $ctx: $T requested as $PID ($code)"; pending="$pending $ctx" ;;
+                      *) echo "FAIL $ctx: request HTTP $code $(head -c 300 /work/r)"; fail=1 ;;
+                    esac
+                  done < /work/ids
+                  for ctx in $pending; do
+                    i=0
+                    until has "$ctx" "$T"; do
+                      i=$((i + 1)); if [ "$i" -gt 60 ]; then echo "FAIL $ctx: $T not issued after 5 minutes"; fail=1; continue 2; fi
+                      sleep 5
+                    done
+                    echo "OK   $ctx: $T issued"
+                  done
+                  exit "$fail"
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {cpu: 100m, memory: 64Mi}}
+              volumeMounts:
+                - {name: key, mountPath: /keys, readOnly: true}
+                - {name: work, mountPath: /work}
+          volumes:
+            - name: key
+              secret: {secretName: portal-identityhub, defaultMode: 0440, items: [{key: identityhub-api-key, path: identityhub-api-key}]}
+            - name: work
+              emptyDir: {medium: Memory, sizeLimit: 1Mi}
