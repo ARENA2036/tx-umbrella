@@ -1,26 +1,22 @@
-# Automatic DataExchangeGovernanceCredential issuance for the ADS participants listed in BPNS (txcd-portal).
+# Automatic, idempotent DataExchangeGovernanceCredential issuance for governance-approved ADS participants
+# (managed by ArgoCD Application ads-onboarding).
 #
 # tx-edc requests MembershipCredential, DataExchangeGovernanceCredential and BpnCredential on every DSP 2025-1 call;
-# the Portal only issues Membership and BPN, so new connectors fail DCP with "Number of requested credentials does not
-# match the number of returned credentials". Every 10 minutes this CronJob requests the missing DEG credential for
-# each BPN in BPNS whose participant already holds an ISSUED MembershipCredential from our issuer.
-# Onboard a new ADS participant: add its BPN to BPNS, commit, apply.
+# the Portal issues only Membership and BPN. Every 10 minutes this CronJob requests the missing DEG credential from the
+# trusted IssuerService for each BPN in ConfigMap ads-deg-approvals that has an approvalReference and whose participant
+# already holds an ISSUED MembershipCredential. Same DCP request as charts/alpha/templates/deg-issuance.yaml
+# (tx-umbrella). Participants with a valid DEG are skipped.
 #
-# Same request as charts/alpha/templates/deg-issuance.yaml (tx-umbrella): DCP credential request through the
-# IdentityHub Identity API with the Portal's admin key, definition dataExchangeGovernanceCredential-id, holderPid
-# <ctx>-dataexchangegovernancecredential (a new suffix only when the previous request ended ISSUED/ERROR/REJECTED).
-# Idempotent: participants with a usable DEG are skipped.
-#
-# Apply:    kubectl -n txcd-portal apply -f deg-auto-issuance.yaml
-# Run now:  kubectl -n txcd-portal create job deg-auto-issuance-now --from=cronjob/deg-auto-issuance
+# Needs (one-time, outside ArgoCD): Secret ads-identityhub-api-key (key identityhub-api-key = txcd-portal
+# portal-identityhub/identityhub-api-key) and the 8082 rule in manifests/shared-services-access.yaml.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: deg-auto-issuance
-  namespace: txcd-portal
+  name: ads-deg-issuance
+  namespace: agentic-dataspace
   labels:
-    app.kubernetes.io/name: deg-auto-issuance
-    app.kubernetes.io/part-of: alpha
+    app.kubernetes.io/name: ads-deg-issuance
+    app.kubernetes.io/part-of: agentic-dataspace
 spec:
   schedule: "*/10 * * * *"
   concurrencyPolicy: Forbid
@@ -33,8 +29,8 @@ spec:
       template:
         metadata:
           labels:
-            app.kubernetes.io/name: deg-auto-issuance
-            app.kubernetes.io/part-of: alpha
+            app.kubernetes.io/name: ads-deg-issuance
+            app.kubernetes.io/part-of: agentic-dataspace
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
@@ -43,11 +39,9 @@ spec:
             - name: issue
               image: "docker.io/alpine/k8s:1.31.3@sha256:7f485a380b3b890b8f4d0de63e242b79db728ef1e0fc5ae30d30cbe5f9e2d242"
               env:
-                - {name: IH, value: "http://identityhub:8082/api/identity"}
+                - {name: IH, value: "http://identityhub.txcd-portal.svc.cluster.local:8082/api/identity"}
                 - {name: ISSUER_DID, value: "did:web:issuer.test.tractus-x.com:BPNL00000003CRHK"}
                 - {name: DEF_ID, value: "dataExchangeGovernanceCredential-id"}
-                # ADS participants (space separated BPNLs); IdentityHub participantContextId = lower-case BPN
-                - {name: BPNS, value: "BPNL000000000NPH BPNL000000000OOS"}
               command: ["/bin/sh", "-c"]
               args:
                 - |
@@ -64,8 +58,10 @@ spec:
                         and ((.verifiableCredential.credential.expirationDate // "9999-12-31T00:00:00Z")
                              | sub("\\.[0-9]+"; "") | fromdateiso8601) > now)' /work/c >/dev/null
                   }
-                  for b in $BPNS; do echo "$b" | tr 'A-Z' 'a-z'; done > /work/ids
-                  echo "participants: $(tr '\n' ' ' < /work/ids)"
+                  # governance approval: only BPNs with an approvalReference; participantContextId = lower-case BPN
+                  jq -r '.[] | select((.approvalReference // "") == "") | "skip \(.bpn): no approvalReference"' /approvals/approved.json
+                  jq -r '.[] | select((.approvalReference // "") != "") | .bpn | ascii_downcase' /approvals/approved.json > /work/ids
+                  echo "approved participants: $(tr '\n' ' ' < /work/ids)"
                   fail=0; pending=""
                   while read -r ctx; do
                     has "$ctx" MembershipCredential || { echo "skip $ctx: not onboarded (no issued MembershipCredential)"; continue; }
@@ -101,9 +97,12 @@ spec:
               resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {cpu: 100m, memory: 64Mi}}
               volumeMounts:
                 - {name: key, mountPath: /keys, readOnly: true}
+                - {name: approvals, mountPath: /approvals, readOnly: true}
                 - {name: work, mountPath: /work}
           volumes:
             - name: key
-              secret: {secretName: portal-identityhub, defaultMode: 0440, items: [{key: identityhub-api-key, path: identityhub-api-key}]}
+              secret: {secretName: ads-identityhub-api-key, defaultMode: 0440, items: [{key: identityhub-api-key, path: identityhub-api-key}]}
+            - name: approvals
+              configMap: {name: ads-deg-approvals}
             - name: work
               emptyDir: {medium: Memory, sizeLimit: 1Mi}

@@ -1,0 +1,17 @@
+# Governance approvals for DataExchangeGovernanceCredential issuance (managed by ArgoCD Application ads-onboarding).
+# Onboard a new ADS participant: add an entry with its BPN and the approval reference (evidence that its governance
+# agreement was validated), commit and push. Entries without approvalReference are never issued.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ads-deg-approvals
+  namespace: agentic-dataspace
+  labels:
+    app.kubernetes.io/name: ads-deg-issuance
+    app.kubernetes.io/part-of: agentic-dataspace
+data:
+  approved.json: |
+    [
+      {"bpn": "BPNL000000000NPH", "approvalReference": "ADS migration 2026-12-01: DEG issuance approved by operator for ads-1-edc"},
+      {"bpn": "BPNL000000000OOS", "approvalReference": "ADS migration 2026-12-01: DEG issuance approved by operator for ads-2-edc"}
+    ]

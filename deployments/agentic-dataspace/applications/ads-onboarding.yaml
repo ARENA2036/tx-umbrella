@@ -1,0 +1,22 @@
+# ArgoCD Application for ADS participant onboarding: governance-approved DataExchangeGovernanceCredential issuance.
+# Automated sync: adding an approved BPN to ads-deg-approvals and pushing is enough.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ads-onboarding
+  namespace: argocd-txcd
+spec:
+  project: agentic-dataspace
+  source:
+    repoURL: https://github.com/ARENA2036/tx-umbrella.git
+    targetRevision: feat/ads-agentic-dataspace
+    path: deployments/agentic-dataspace/onboarding
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: agentic-dataspace
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=false

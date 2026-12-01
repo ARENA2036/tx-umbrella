@@ -31,6 +31,17 @@ spec:
           port: 8087
         - protocol: TCP
           port: 8083
+    # DataExchangeGovernanceCredential issuance (CronJob ads-deg-issuance, Application ads-onboarding)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentic-dataspace
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ads-deg-issuance
+      ports:
+        - protocol: TCP
+          port: 8082
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
