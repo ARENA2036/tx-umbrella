@@ -1,0 +1,32 @@
+# Shared by both test-dev company connectors. Loaded first; ai-test-dev-N.yaml overrides.
+install:
+  postgresql: false
+  vault: false
+
+dcp:
+  trustedIssuers:
+    - did:web:issuer.test.tractus-x.com:BPNL00000003CRHK
+
+  sts:
+    oauth:
+      token_url: http://identityhub.txcd-portal.svc.cluster.local:8087/api/sts/token
+
+controlplane:
+  image:
+    repository: tractusx/edc-controlplane-postgresql-hashicorp-vault
+    tag: "0.13.0"
+
+  bdrs:
+    server:
+      url: http://bdrs.txcd-portal.svc.cluster.local:8082/api/directory
+
+dataplane:
+  image:
+    repository: tractusx/edc-dataplane-hashicorp-vault
+    tag: "0.13.0"
+
+  token:
+    signer:
+      privatekey_alias: tokenSignerPrivateKey
+    verifier:
+      publickey_alias: tokenSignerPublicKey

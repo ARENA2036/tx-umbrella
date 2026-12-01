@@ -1,0 +1,78 @@
+# ai-test-dev-1-edc (BPNL000000000LQV), namespace test-dev. Loaded after common.yaml.
+fullnameOverride: ai-test-dev-1-edc
+
+install:
+  postgresql: true
+  vault: false
+
+participant:
+  id: "did:web:identityhub.test.tractus-x.com:BPNL000000000LQV"
+  bpnl: "BPNL000000000LQV"
+  contextId: "bpnl000000000lqv"
+
+dcp:
+  sts:
+    oauth:
+      client:
+        id: "did:web:identityhub.test.tractus-x.com:BPNL000000000LQV"
+        secret_alias: "edc-wallet-secret"
+
+controlplane:
+  url:
+    protocol: http://ai-test-dev-1-edc-controlplane.test-dev.svc.cluster.local:8084
+  endpoints:
+    management:
+      authKeySecretRef:
+        name: "ai-test-dev-1-edc-auth"
+        key: management-api-key
+  env:
+    TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000lqv"
+    TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000lqv"
+
+dataplane:
+  url:
+    public: http://ai-test-dev-1-edc-dataplane.test-dev.svc.cluster.local:8081/api/public
+  endpoints:
+    proxy:
+      authKeySecretRef:
+        name: "ai-test-dev-1-edc-proxy"
+        key: proxy-api-key
+  env:
+    TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000lqv"
+    TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000lqv"
+
+postgresql:
+  auth:
+    username: postgres
+    database: postgres
+    password: ""
+    existingSecret: "ai-test-dev-1-edc-db-admin"
+    secretKeys:
+      adminPasswordKey: postgres-password
+
+  customUser:
+    name: edc
+    database: edc
+    password: ""
+    existingSecret: "ai-test-dev-1-edc-db-user"
+    secretKeys:
+      name: CUSTOM_USER
+      database: CUSTOM_DB
+      password: CUSTOM_PASSWORD
+
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClass: premium-perf1-stackit
+
+vault:
+  hashicorp:
+    url: "https://vault-txcd.test.tractus-x.com"
+    token: "from-secret-ref"
+    tokenSecretRef:
+      name: "ai-test-dev-1-edc-vault-token"
+      key: token
+    paths:
+      secret: /v1/secret
+      health: /v1/sys/health
+      folder: "test-dev/ai-test-dev-1-edc/runtime"
