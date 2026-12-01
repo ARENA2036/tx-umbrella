@@ -1,0 +1,62 @@
+# Allows the ADS connectors in namespace agentic-dataspace to reach IdentityHub (STS 8087, credential service 8083)
+# and BDRS (8082) in txcd-portal. Additive: the test-dev policies allow-ads-edcs-* stay untouched.
+# Target namespace txcd-portal is outside the agentic-dataspace AppProject, so this file is applied with kubectl.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agentic-dataspace-edcs-identityhub
+  namespace: txcd-portal
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identityhub
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentic-dataspace
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/instance
+                operator: In
+                values:
+                  - ads-1-edc-controlplane
+                  - ads-1-edc-dataplane
+                  - ads-2-edc-controlplane
+                  - ads-2-edc-dataplane
+      ports:
+        - protocol: TCP
+          port: 8087
+        - protocol: TCP
+          port: 8083
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agentic-dataspace-edcs-bdrs
+  namespace: txcd-portal
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bdrs
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentic-dataspace
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/instance
+                operator: In
+                values:
+                  - ads-1-edc-controlplane
+                  - ads-1-edc-dataplane
+                  - ads-2-edc-controlplane
+                  - ads-2-edc-dataplane
+      ports:
+        - protocol: TCP
+          port: 8082

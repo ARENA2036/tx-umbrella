@@ -1,0 +1,30 @@
+# ArgoCD Application for the ads-1-edc connector in namespace agentic-dataspace.
+# Source: branch feat/ads-agentic-dataspace of ARENA2036/tx-umbrella (deployments/agentic-dataspace).
+# The chart is tractusx-connector 0.13.0 with hack/patches/tractusx-connector-0.13.0-secret-refs.patch applied
+# (tokenSecretRef, authKeySecretRef, enableServiceLinks: false). No automated sync: sync manually.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ads-1-edc
+  namespace: argocd-txcd
+spec:
+  project: agentic-dataspace
+  source:
+    repoURL: https://github.com/ARENA2036/tx-umbrella.git
+    targetRevision: feat/ads-agentic-dataspace
+    path: deployments/agentic-dataspace/chart/tractusx-connector
+    helm:
+      releaseName: ads-1-edc
+      valueFiles:
+        - ../../values/common.yaml
+        - ../../values/token-signing.yaml
+        - ../../values/database-1.yaml
+        - ../../values/auth-1.yaml
+        - ../../values/vault-1.yaml
+        - ../../values/ads-1.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: agentic-dataspace
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=false

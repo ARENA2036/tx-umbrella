@@ -1,0 +1,2 @@
+# Vendored, already patched chart: keep its lock files (the repository root ignores Chart.lock).
+!Chart.lock

@@ -1,0 +1,27 @@
+fullnameOverride: ads-2-edc
+
+participant:
+  id: "did:web:identityhub.test.tractus-x.com:BPNL000000000OOS"
+  bpnl: "BPNL000000000OOS"
+  contextId: "bpnl000000000oos"
+
+dcp:
+  sts:
+    oauth:
+      client:
+        id: "did:web:identityhub.test.tractus-x.com:BPNL000000000OOS"
+        secret_alias: "edc-wallet-secret"
+
+controlplane:
+  url:
+    protocol: http://ads-2-edc-controlplane.agentic-dataspace.svc.cluster.local:8084
+  env:
+    TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000oos"
+    TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000oos"
+
+dataplane:
+  url:
+    public: http://ads-2-edc-dataplane.agentic-dataspace.svc.cluster.local:8081/api/public
+  env:
+    TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000oos"
+    TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000oos"

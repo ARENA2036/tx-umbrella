@@ -1,0 +1,13 @@
+controlplane:
+  endpoints:
+    management:
+      authKeySecretRef:
+        name: "ads-2-edc-auth"
+        key: management-api-key
+
+dataplane:
+  endpoints:
+    proxy:
+      authKeySecretRef:
+        name: "ads-2-edc-proxy"
+        key: proxy-api-key
