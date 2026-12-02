@@ -1,4 +1,4 @@
-# ArgoCD Application for the company connector ai-test-dev-2-edc in namespace test-dev.
+# ArgoCD Application for the company connector ai-test-dev-2-edc in namespace agentic-dataspace.
 # Same tested chart as the ADS connectors (deployments/agentic-dataspace/chart, read-only reuse). Manual sync.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -6,19 +6,28 @@ metadata:
   name: ai-test-dev-2-edc
   namespace: argocd-txcd
 spec:
-  project: test-dev
+  project: agentic-dataspace
   source:
     repoURL: https://github.com/ARENA2036/tx-umbrella.git
     targetRevision: feat/ads-agentic-dataspace
     path: deployments/agentic-dataspace/chart/tractusx-connector
     helm:
       releaseName: ai-test-dev-2-edc
+      parameters:
+        - name: controlplane.resources.limits.cpu
+          value: "750m"
+        - name: controlplane.resources.requests.cpu
+          value: "250m"
+        - name: dataplane.resources.limits.cpu
+          value: "750m"
+        - name: dataplane.resources.requests.cpu
+          value: "250m"
       valueFiles:
-        - ../../../test-dev/values/common.yaml
-        - ../../../test-dev/values/ai-test-dev-2.yaml
+        - ../../values/common.yaml
+        - ../../values/ai-test-dev-2.yaml
   destination:
     server: https://kubernetes.default.svc
-    namespace: test-dev
+    namespace: agentic-dataspace
   syncPolicy:
     syncOptions:
       - CreateNamespace=false

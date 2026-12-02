@@ -26,6 +26,10 @@ spec:
                   - ads-1-edc-dataplane
                   - ads-2-edc-controlplane
                   - ads-2-edc-dataplane
+                  - ai-test-dev-1-edc-controlplane
+                  - ai-test-dev-1-edc-dataplane
+                  - ai-test-dev-2-edc-controlplane
+                  - ai-test-dev-2-edc-dataplane
       ports:
         - protocol: TCP
           port: 8087
@@ -68,6 +72,10 @@ spec:
                   - ads-1-edc-dataplane
                   - ads-2-edc-controlplane
                   - ads-2-edc-dataplane
+                  - ai-test-dev-1-edc-controlplane
+                  - ai-test-dev-1-edc-dataplane
+                  - ai-test-dev-2-edc-controlplane
+                  - ai-test-dev-2-edc-dataplane
       ports:
         - protocol: TCP
           port: 8082
