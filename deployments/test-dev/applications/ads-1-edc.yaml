@@ -8,7 +8,7 @@ metadata:
   name: ads-1-edc
   namespace: argocd-txcd
 spec:
-  project: agentic-dataspace
+  project: test-dev
   source:
     repoURL: https://github.com/ARENA2036/tx-umbrella.git
     targetRevision: feat/ads-agentic-dataspace
@@ -16,11 +16,11 @@ spec:
     helm:
       releaseName: ads-1-edc
       valueFiles:
-        - ../../values/common.yaml
-        - ../../values/ads-1.yaml
+        - ../../../test-dev/values/common.yaml
+        - ../../../test-dev/values/ads-1.yaml
   destination:
     server: https://kubernetes.default.svc
-    namespace: agentic-dataspace
+    namespace: test-dev
   syncPolicy:
     syncOptions:
       - CreateNamespace=false
