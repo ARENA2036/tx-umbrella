@@ -1,4 +1,4 @@
-# ai-test-dev-2-edc (BPNL000000000MQ6), namespace agentic-dataspace. Loaded after common.yaml.
+# ai-test-dev-2-edc (BPNL000000000MQ6), namespace test-dev. Loaded after common.yaml.
 fullnameOverride: ai-test-dev-2-edc
 
 install:
@@ -19,7 +19,7 @@ dcp:
 
 controlplane:
   url:
-    protocol: http://ai-test-dev-2-edc-controlplane.agentic-dataspace.svc.cluster.local:8084
+    protocol: http://ai-test-dev-2-edc-controlplane.test-dev.svc.cluster.local:8084
   endpoints:
     management:
       authKeySecretRef:
@@ -31,7 +31,7 @@ controlplane:
 
 dataplane:
   url:
-    public: http://ai-test-dev-2-edc-dataplane.agentic-dataspace.svc.cluster.local:8081/api/public
+    public: http://ai-test-dev-2-edc-dataplane.test-dev.svc.cluster.local:8081/api/public
   endpoints:
     proxy:
       authKeySecretRef:

@@ -12,6 +12,11 @@ dcp:
       token_url: http://identityhub.txcd-portal.svc.cluster.local:8087/api/sts/token
 
 controlplane:
+  resources:
+    requests:
+      cpu: 250m
+    limits:
+      cpu: 750m
   image:
     repository: tractusx/edc-controlplane-postgresql-hashicorp-vault
     tag: "0.13.0"
@@ -21,6 +26,11 @@ controlplane:
       url: http://bdrs.txcd-portal.svc.cluster.local:8082/api/directory
 
 dataplane:
+  resources:
+    requests:
+      cpu: 250m
+    limits:
+      cpu: 750m
   image:
     repository: tractusx/edc-dataplane-hashicorp-vault
     tag: "0.13.0"
