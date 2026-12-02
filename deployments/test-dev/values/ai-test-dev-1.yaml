@@ -18,8 +18,22 @@ dcp:
         secret_alias: "edc-wallet-secret"
 
 controlplane:
+  ingresses:
+    - enabled: true
+      hostname: "edc-ai-test-dev-1.test.tractus-x.com"
+      className: nginx
+      annotations:
+        nginx.ingress.kubernetes.io/ssl-redirect: "true"
+      endpoints:
+        - management
+        - protocol
+      tls:
+        enabled: true
+        secretName: "ai-test-dev-1-edc-tls"
+      certManager:
+        clusterIssuer: letsencrypt-prod
   url:
-    protocol: http://ai-test-dev-1-edc-controlplane.test-dev.svc.cluster.local:8084
+    protocol: https://edc-ai-test-dev-1.test.tractus-x.com
   endpoints:
     management:
       authKeySecretRef:
@@ -30,8 +44,21 @@ controlplane:
     TX_IAM_IATP_CREDENTIALSERVICE_URL: "http://identityhub.txcd-portal.svc.cluster.local:8083/api/credentials/v1/participants/bpnl000000000lqv"
 
 dataplane:
+  ingresses:
+    - enabled: true
+      hostname: "edc-ai-test-dev-1.test.tractus-x.com"
+      className: nginx
+      annotations:
+        nginx.ingress.kubernetes.io/ssl-redirect: "true"
+      endpoints:
+        - public
+      tls:
+        enabled: true
+        secretName: "ai-test-dev-1-edc-tls"
+      certManager:
+        clusterIssuer: letsencrypt-prod
   url:
-    public: http://ai-test-dev-1-edc-dataplane.test-dev.svc.cluster.local:8081/api/public
+    public: https://edc-ai-test-dev-1.test.tractus-x.com/api/public
   endpoints:
     proxy:
       authKeySecretRef:
