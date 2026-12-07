@@ -7,3 +7,7 @@ target/
 **/values-local.yaml
 **/your-values.yaml
 hack/smtp.sh
+.secrets
+__pycache__/
+__MACOSX/
+.DS_Store

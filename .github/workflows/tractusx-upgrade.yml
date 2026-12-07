@@ -1,0 +1,549 @@
+name: Tractus-X release upgrade (Claude agents)
+
+# Upgrades this repository's Helm charts to a Tractus-X release with three Claude agents:
+#   Release Planner (read release notes, plan; summary + status) · Chart Updater (change, validate, repair)
+#   Security Reviewer (risks, read-only)
+# Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
+# Runs only from an authorized branch. The agents commit and push nothing; nothing is ever deployed, merged or opened as PR.
+# Results: GitHub -> artifact `tractusx-upgrade-<release>` AND a NEW branch upgrade/tractusx-<release>-run<N>, pushed by
+#          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
+#          never writes to them: no push, no merge, no pull request.
+#          Local act -> uncommitted changes in your working tree, no branch.
+# All URLs and allowed sources are set once in `env:` below; nothing else in the agents or tools is fixed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_release:
+        description: 'Release to upgrade to, e.g. 26.09'
+        required: true
+      check_mode:
+        description: 'target-only = read only that release; full-path = also every release in between'
+        type: choice
+        options: [target-only, full-path]
+        default: target-only
+      add_new_components:
+        description: 'Add components new in the release to the umbrella, disabled by default'
+        type: boolean
+        default: true
+      baseline_release:
+        description: 'Current release of this repo (YY.MM) or "auto" (README badge)'
+        default: auto
+        required: true
+  # Start from GitHub without the workflow being on the default branch: push your own branch with a changed
+  # .github/upgrade/upgrade-request.env (the release to upgrade to). Other pushes do not start it.
+  push:
+    branches: ['chore/**']
+    paths: ['.github/upgrade/upgrade-request.env']
+
+concurrency:
+  group: tractusx-upgrade-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_MODEL: claude-sonnet-5-5
+  HELM_VERSION: v3.16.4
+  NODE_VERSION: "20"
+  AUTHORIZED_BRANCHES: '^(main|develop|(chore|feature|fix|upgrade)/.+)$'   # branches the run may START from (read only)
+  # ---- settings (the only place with fixed values) -------------------------------------------------
+  CHANGELOG_URL: https://eclipse-tractusx.github.io/blog-changelog          # release notes: <CHANGELOG_URL>/release-YY-MM/
+  HELM_INDEX_URL: https://eclipse-tractusx.github.io/charts/dev/index.yaml  # official Helm repository
+  PROJECT_URL: ${{ github.server_url }}/${{ github.repository }}           # this repository
+  UMBRELLA_CHART: ''                                                        # empty = detected automatically
+  EVIDENCE_PREFIXES: >-
+    https://eclipse-tractusx.github.io/
+    https://github.com/eclipse-tractusx/
+    https://raw.githubusercontent.com/eclipse-tractusx/
+    ${{ github.server_url }}/${{ github.repository }}
+  TOOLS: .github/upgrade
+  DENY_TOOLS: >-
+    Bash(kubectl:*),Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),
+    Bash(helm rollback:*),Bash(helm test:*),Bash(minikube:*),Bash(kind:*),Bash(k9s:*),
+    Bash(git push:*),Bash(git commit:*),Bash(git reset:*),Bash(git checkout:*),Bash(git switch:*),Bash(rm:*),
+    Bash(curl:*),Bash(wget:*)
+
+jobs:
+  # ===================================================================== 1. start + tools
+  prepare:
+    name: "Start · authorize branch · install Helm, Node.js, Claude Code"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      release: ${{ steps.r.outputs.release }}
+      release_url: ${{ steps.r.outputs.url }}
+      upgrade_dir: docs/upgrade/${{ steps.r.outputs.release }}
+      check_mode: ${{ steps.req.outputs.check_mode }}
+      add_new_components: ${{ steps.req.outputs.add_new_components }}
+      baseline_release: ${{ steps.req.outputs.baseline_release }}
+      umbrella: ${{ steps.u.outputs.umbrella }}
+    steps:
+      - name: Guard — authorized source branch (read only; results never go back to it)
+        env:
+          SOURCE_BRANCH: ${{ github.ref_name }}
+        run: |
+          [[ "$SOURCE_BRANCH" =~ $AUTHORIZED_BRANCHES ]] || { echo "::error::Branch '$SOURCE_BRANCH' is not authorized (pattern $AUTHORIZED_BRANCHES)"; exit 1; }
+          echo "Source branch: $SOURCE_BRANCH (authorized)"
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+      - name: Guard — agent files and tools present
+        run: |
+          missing=""
+          for f in .claude/agents/00-shared-rules.md .claude/agents/01-release-planner.md .claude/agents/02-chart-updater.md \
+                   .claude/agents/03-security-reviewer.md $TOOLS/values_migration.py $TOOLS/validate.sh $TOOLS/upgrade_tools.py; do
+            [ -f "$f" ] || missing="$missing $f"
+          done
+          [ -z "$missing" ] || { echo "::error::Missing files:$missing"; exit 1; }
+          echo "4 agent files + 3 tools present (OK)"
+      - name: Guard — no uncommitted chart changes
+        run: |
+          dirty=$(git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' \
+                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
+          [ -z "$dirty" ] || { echo "::error::Uncommitted changes outside the upgrade tooling. Commit or stash them first:"; echo "$dirty"; exit 1; }
+          echo "No uncommitted chart changes (OK)"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Find the umbrella chart
+        id: u
+        run: |
+          pip install --quiet pyyaml
+          U=$(python3 "$TOOLS/values_migration.py" umbrella)
+          [ -n "$U" ] || { echo "::error::Could not find the umbrella chart — set UMBRELLA_CHART"; exit 1; }
+          echo "umbrella=$U" >> "$GITHUB_OUTPUT"; echo "Umbrella chart: $U"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install Claude Code
+        run: |
+          npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+          echo "node $(node --version) · $(helm version --short) · claude $(claude --version 2>/dev/null | head -1)"
+      - name: Read the request (form inputs, or .github/upgrade/upgrade-request.env on push)
+        id: req
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_RELEASE: ${{ inputs.target_release }}
+          IN_MODE: ${{ inputs.check_mode }}
+          IN_NEW: ${{ inputs.add_new_components }}
+          IN_BASE: ${{ inputs.baseline_release }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            F=.github/upgrade/upgrade-request.env
+            test -s "$F" || { echo "::error::$F missing"; exit 1; }
+            get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$F" | tail -1 | tr -d "\r\"' "; }
+            IN_RELEASE=$(get TARGET_RELEASE); IN_MODE=$(get CHECK_MODE); IN_NEW=$(get ADD_NEW_COMPONENTS); IN_BASE=$(get BASELINE_RELEASE)
+          fi
+          IN_MODE=${IN_MODE:-target-only}; IN_NEW=${IN_NEW:-true}; IN_BASE=${IN_BASE:-auto}
+          [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || { echo "::error::CHECK_MODE must be target-only or full-path"; exit 1; }
+          [[ "$IN_NEW" =~ ^(true|false)$ ]] || { echo "::error::ADD_NEW_COMPONENTS must be true or false"; exit 1; }
+          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=$IN_NEW"; echo "baseline_release=$IN_BASE"; } >> "$GITHUB_OUTPUT"
+          echo "request ($EVENT): release=$IN_RELEASE mode=$IN_MODE new-components=$IN_NEW baseline=$IN_BASE"
+      - name: Check the release exists
+        id: r
+        env:
+          REL: ${{ steps.req.outputs.target_release }}
+        run: |
+          [[ "$REL" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "::error::target_release must look like 26.09 (got '$REL')"; exit 1; }
+          URL="$CHANGELOG_URL/release-${REL/./-}/"
+          CODE=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors --connect-timeout 20 "$URL" || true)
+          case "$CODE" in
+            200) ;;
+            404) echo "::error::No official changelog for $REL at $URL (404)"; exit 1 ;;
+            *)   echo "::warning::Could not reach $URL (network/TLS, code '$CODE') — continuing; the Release Planner will read the page" ;;
+          esac
+          echo "release=$REL" >> "$GITHUB_OUTPUT"; echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Release $REL found: $URL"
+
+  # ===================================================================== 2. Release Planner · plan
+  planner:
+    name: "Agent 1 · Release Planner — read release notes, plan"
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
+      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install yq, jq, PyYAML
+        run: |
+          pip install --quiet pyyaml
+          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
+          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_$A" && $S install -m755 /tmp/yq /usr/local/bin/yq; }
+          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
+      - name: Prepare working directory & official Helm repository
+        run: |
+          rm -rf "$UPGRADE_DIR"; mkdir -p "$UPGRADE_DIR"          # never reuse results of earlier runs
+          git rev-parse HEAD > "$UPGRADE_DIR/base-sha.txt"
+          helm repo add tractusx-dev "$(dirname "$HELM_INDEX_URL")" --force-update
+          helm repo update tractusx-dev
+          helm search repo tractusx-dev --versions -o json > "$UPGRADE_DIR/available-charts.json"
+      - name: Run Release Planner (phase plan)
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: true
+          prompt: |
+            You are the Release Planner. Phase: plan.
+            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+            You MUST save <DIR>/release.json, <DIR>/plan.json, <DIR>/plan.md and <DIR>/tasks.json with the Write tool.
+            Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
+          claude_args: >-
+            --model ${{ env.CLAUDE_MODEL }}
+            --max-turns 100
+            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)"
+            --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}"
+      - name: Gate — release read, plan valid, no chart edits
+        run: |
+          echo "files written by the Release Planner:"; ls -1 "$UPGRADE_DIR" | sed 's/^/  /'
+          for f in release.json plan.json; do test -s "$UPGRADE_DIR/$f" || { echo "::error::Release Planner did not write $f"; exit 1; }; done
+          if [ ! -s "$UPGRADE_DIR/tasks.json" ]; then
+            echo "::warning::Release Planner wrote no tasks.json — using a default task list"
+            echo '{"chart_updater":["apply every verified change in plan.json, then validate and repair"],"security_reviewer":["review the change set and the resulting values files"]}' > "$UPGRADE_DIR/tasks.json"
+          fi
+          python3 "$TOOLS/upgrade_tools.py" open-items --dir "$UPGRADE_DIR"
+          python3 "$TOOLS/upgrade_tools.py" plan-check "$UPGRADE_DIR/plan.json" --release "$RELEASE"
+          [ "$(jq '.unresolved|length' "$UPGRADE_DIR/plan.json")" != "0" ] || echo "::warning::Release Planner recorded no open items"
+          [ -z "$(git status --porcelain -- charts/)" ] || { echo "::error::Release Planner modified charts/"; exit 1; }
+          echo "planned changes: $(jq '[.changes[]|select(.action!="migrate")]|length' "$UPGRADE_DIR/plan.json") · values migrations: $(jq '[.changes[]|select(.action=="migrate")]|length' "$UPGRADE_DIR/plan.json") · unresolved: $(jq '.unresolved|length' "$UPGRADE_DIR/plan.json")"
+          [ -f "$UPGRADE_DIR/plan.md" ] && cat "$UPGRADE_DIR/plan.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-plan
+          path: ${{ env.UPGRADE_DIR }}
+
+  # ===================================================================== 3. Chart Updater
+  updater:
+    name: "Agent 2 · Chart Updater — change, validate, repair"
+    needs: [prepare, planner]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
+      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: upgrade-plan
+          path: ${{ env.UPGRADE_DIR }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install yq, jq, kubeconform, PyYAML
+        run: |
+          pip install --quiet pyyaml
+          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
+          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_$A" && $S install -m755 /tmp/yq /usr/local/bin/yq; }
+          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
+          command -v kubeconform >/dev/null || curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-$A.tar.gz" | $S tar -xz -C /usr/local/bin kubeconform
+          echo "K8S_VERSION=$(jq -r '.kubernetes_version // ""' "$UPGRADE_DIR/release.json")" >> "$GITHUB_ENV"
+      - name: Run Chart Updater
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          UPGRADE_DIR: ${{ env.UPGRADE_DIR }}
+          K8S_VERSION: ${{ env.K8S_VERSION }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: true
+          prompt: |
+            You are the Chart Updater.
+            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+            Kubernetes version <KUBERNETES_VERSION>: ${{ env.K8S_VERSION }}
+            You MUST save <DIR>/update-result.json with the Write tool.
+            Read .claude/agents/00-shared-rules.md, then .claude/agents/02-chart-updater.md. Follow them exactly.
+          claude_args: >-
+            --model ${{ env.CLAUDE_MODEL }}
+            --max-turns 120
+            --allowedTools "Read,Glob,Grep,Edit(charts/**),Edit(docs/upgrade/**),Write(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py apply:*),Bash(python3 .github/upgrade/upgrade_tools.py:*),Bash(bash .github/upgrade/validate.sh),Bash(helm lint:*),Bash(helm template:*),Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(git diff:*),Bash(git show:*)"
+            --disallowedTools "Write(charts/**),${{ env.DENY_TOOLS }}"
+      - name: Gate — every planned change applied; only planned changes; final validation
+        if: ${{ always() }}
+        run: |
+          # Safety net: if the Chart Updater stopped early, apply the remaining planned changes (chart versions,
+          # dependency versions, image tags, settings moves). Values already at the target are left alone,
+          # reverted changes are not touched, and a value that differs from the plan is skipped and reported.
+          python3 "$TOOLS/values_migration.py" apply "$UPGRADE_DIR/plan.json"
+          python3 "$TOOLS/upgrade_tools.py" preservation --strict \
+            --base "$(cat "$UPGRADE_DIR/base-sha.txt")" --plan "$UPGRADE_DIR/plan.json" --out "$UPGRADE_DIR/preservation.json"
+          bash "$TOOLS/validate.sh"
+          test -s "$UPGRADE_DIR/update-result.json" || echo '{"validation":"unknown","note":"Chart Updater wrote no update-result.json"}' > "$UPGRADE_DIR/update-result.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-result
+          path: ${{ env.UPGRADE_DIR }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upgraded-charts
+          path: |
+            charts/
+            !charts/**/charts/*.tgz
+
+  # ===================================================================== 4. Security Reviewer
+  security:
+    name: "Agent 3 · Security Reviewer — check risks"
+    needs: [prepare, updater]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
+      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: update-result
+          path: ${{ env.UPGRADE_DIR }}
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: upgraded-charts
+          path: charts
+      - name: Prepare the change set for the review
+        run: |
+          git diff "$(cat "$UPGRADE_DIR/base-sha.txt")" -- charts/ ':!charts/**/charts/*.tgz' > "$UPGRADE_DIR/changes.diff" || true
+          echo "change set: $(grep -c '^diff --git' "$UPGRADE_DIR/changes.diff") file(s)"
+      - name: Snapshot
+        run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.before || true
+      - name: Run Security Reviewer
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            You are the Security Reviewer.
+            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+            The full change set is in <DIR>/changes.diff (read it with the Read tool).
+            You MUST save <DIR>/security-report.json and <DIR>/security-report.md with the Write tool.
+            Read .claude/agents/00-shared-rules.md, then .claude/agents/03-security-reviewer.md. Follow them exactly.
+          claude_args: >-
+            --model ${{ env.CLAUDE_MODEL }}
+            --max-turns 80
+            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git show:*),Bash(yq:*),Bash(jq:*)"
+            --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),Edit(.github/**),Write(.github/**),${{ env.DENY_TOOLS }}"
+      - name: Gate — Security Reviewer wrote only its report
+        run: |
+          git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.after || true
+          bad=$(diff <(sort /tmp/sec.before) <(sort /tmp/sec.after) | sed -n 's/^> [0-9a-f]*  //p' | grep -vxF -e "$UPGRADE_DIR/security-report.json" -e "$UPGRADE_DIR/security-report.md" || true)
+          [ -z "$bad" ] || { echo "::error::Security Reviewer changed other files:"; echo "$bad"; exit 1; }
+          test -s "$UPGRADE_DIR/security-report.json" || { echo "::warning::Security Reviewer wrote no report" >&2; echo '{"findings":[],"missing":true,"note":"Security Reviewer wrote no report"}'; } > "$UPGRADE_DIR/security-report.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: ${{ env.UPGRADE_DIR }}/security-report.*
+
+  # ===================================================================== 5. Release Planner · final
+  final:
+    name: "Agent 1 · Release Planner — summary, status, release notes & checks"
+    needs: [prepare, updater, security]
+    if: ${{ always() && needs.updater.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
+      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: update-result
+          path: ${{ env.UPGRADE_DIR }}
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: upgraded-charts
+          path: charts
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: security-report
+          path: ${{ env.UPGRADE_DIR }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install jq, PyYAML
+        run: |
+          pip install --quiet pyyaml
+          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
+          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
+      - name: Create the Git patch
+        run: |
+          git diff "$(cat "$UPGRADE_DIR/base-sha.txt")" -- charts/ ':(exclude)charts/**/charts/*.tgz' ':(exclude)**/Chart.lock' > "$UPGRADE_DIR/upgrade.patch"
+          git apply --check -R "$UPGRADE_DIR/upgrade.patch" && echo "upgrade.patch: $(wc -l < "$UPGRADE_DIR/upgrade.patch") lines, verified"
+      - name: Snapshot
+        run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.before || true
+      - name: Run Release Planner (phase final)
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: true
+          prompt: |
+            You are the Release Planner. Phase: final.
+            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+            You MUST save <DIR>/summary.md and <DIR>/status.json with the Write tool (save them as files; do not only print them).
+            Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
+          claude_args: >-
+            --model ${{ env.CLAUDE_MODEL }}
+            --max-turns 50
+            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git apply --check:*),Bash(git log:*),Bash(jq:*)"
+            --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}"
+      - name: Gate — Release Planner wrote only under the working directory
+        run: |
+          git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.after || true
+          bad=$(diff <(sort /tmp/rep.before) <(sort /tmp/rep.after) | sed -n 's/^> [0-9a-f]*  //p' | grep -v "^$UPGRADE_DIR/" || true)
+          [ -z "$bad" ] || { echo "::error::Release Planner changed files outside $UPGRADE_DIR:"; echo "$bad"; exit 1; }
+          [ -s "$UPGRADE_DIR/summary.md" ] && echo "Release Planner summary: written" || echo "::warning::Release Planner wrote no summary.md — the release notes are built without it"
+      - name: Final status
+        id: status
+        run: |
+          python3 "$TOOLS/upgrade_tools.py" status --dir "$UPGRADE_DIR" | tee /tmp/status.txt
+          python3 "$TOOLS/upgrade_tools.py" release-notes --dir "$UPGRADE_DIR"
+          echo "status=$(jq -r .status "$UPGRADE_DIR/status.json")" >> "$GITHUB_OUTPUT"
+          { echo "## $(head -1 /tmp/status.txt) — details in CHECKS.md"; echo; cat "$UPGRADE_DIR/RELEASE-NOTES.md"; } >> "$GITHUB_STEP_SUMMARY"   # diagrams render here
+      - name: Upload results (release notes, checks, patch, status, changed charts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
+          path: |
+            ${{ env.UPGRADE_DIR }}
+            charts/
+            !charts/**/charts/*.tgz
+      - name: Fail the run if the upgrade FAILED
+        if: ${{ steps.status.outputs.status == 'FAILED' }}
+        run: |
+          echo "::error::TRACTUS-X UPGRADE STATUS: FAILED — see $UPGRADE_DIR/CHECKS.md"; exit 1
+
+  # ===================================================================== 6. result branch (GitHub only, no agent)
+  publish:
+    name: "Result branch · push the upgrade to a NEW branch (no PR, no merge)"
+    needs: [prepare, final]
+    if: ${{ needs.final.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write          # only this job, which runs no agent; it pushes one NEW branch and nothing else
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
+      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}-run${{ github.run_number }}
+    steps:
+      - name: Skip under act (local runs leave the changes in your working tree)
+        if: ${{ env.ACT }}
+        run: echo "local run - no branch is created"
+      - uses: actions/checkout@v4
+        if: ${{ !env.ACT }}
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: ${{ !env.ACT }}
+        with:
+          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
+          path: /tmp/result
+      - name: Create the result branch from the source commit and push it
+        if: ${{ !env.ACT }}
+        run: |
+          case "$RESULT_BRANCH" in develop|main|master|*/develop|*/main|*/master) echo "::error::refusing '$RESULT_BRANCH'"; exit 1 ;; esac
+          [[ "$RESULT_BRANCH" == upgrade/tractusx-* ]] || { echo "::error::unexpected branch name '$RESULT_BRANCH'"; exit 1; }
+          if git ls-remote --exit-code --heads origin "$RESULT_BRANCH" >/dev/null; then
+            echo "::error::Branch $RESULT_BRANCH already exists - it is never overwritten"; exit 1
+          fi
+          RES=$(dirname "$(find /tmp/result -path "*/$UPGRADE_DIR/upgrade.patch" | head -1)")
+          [ -s "$RES/upgrade.patch" ] || { echo "::error::upgrade.patch not found in the results"; exit 1; }
+          BASE=$(cat "$RES/base-sha.txt")
+          STATUS=$(jq -r .status "$RES/status.json")
+          git switch -c "$RESULT_BRANCH" "$BASE"
+          git apply --index "$RES/upgrade.patch"
+          mkdir -p "$UPGRADE_DIR"
+          for f in RELEASE-NOTES.md CHECKS.md status.json plan.md security-report.md; do
+            [ -f "$RES/$f" ] && cp "$RES/$f" "$UPGRADE_DIR/"
+          done
+          git add -- "$UPGRADE_DIR"
+          echo "files in the result commit:"; git diff --cached --name-only | sed 's/^/  /'
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "chore: upgrade Helm charts to Tractus-X $RELEASE ($STATUS)" \
+                      -m "Created by the Tractus-X release upgrade workflow, run ${{ github.run_number }}. Source: ${{ github.ref_name }} @ $BASE." \
+                      -m "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not deployed, not merged."
+          # push exactly this one new branch; no force, no other refs
+          git push origin "HEAD:refs/heads/$RESULT_BRANCH"
+          URL="${{ github.server_url }}/${{ github.repository }}/tree/$RESULT_BRANCH"
+          { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL)"; echo;
+            echo "Status **$STATUS**. No pull request was created and nothing was merged. Read \`$UPGRADE_DIR/CHECKS.md\` before you use it."; } >> "$GITHUB_STEP_SUMMARY"
+          echo "pushed $RESULT_BRANCH ($STATUS): $URL"
