@@ -3,7 +3,7 @@ name: Tractus-X release upgrade (Claude agents)
 # Upgrades this repository's Helm charts to a Tractus-X release with three Claude agents:
 #   Release Planner (read release notes, plan; summary + status) · Chart Updater (change, validate, repair)
 #   Security Reviewer (risks, read-only)
-# Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
+# Claude Code is called directly (works on push, workflow_dispatch and act). Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
 # Runs only from an authorized branch. The agents commit and push nothing; nothing is ever deployed, merged or opened as PR.
 # Results: GitHub -> artifact `tractusx-upgrade-<release>` AND a NEW branch upgrade/tractusx-<release>-run<N>, pushed by
 #          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
@@ -33,7 +33,7 @@ on:
   # Start from GitHub without the workflow being on the default branch: push your own branch with a changed
   # .github/upgrade/upgrade-request.env (the release to upgrade to). Other pushes do not start it.
   push:
-    branches: ['chore/**']
+    branches: ['main', 'develop', 'chore/**', 'feature/**', 'fix/**', 'upgrade/**']
     paths: ['.github/upgrade/upgrade-request.env']
 
 concurrency:
@@ -59,6 +59,28 @@ env:
     https://raw.githubusercontent.com/eclipse-tractusx/
     ${{ github.server_url }}/${{ github.repository }}
   TOOLS: .github/upgrade
+  AGENT_LOG: |
+    import json, sys
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            print(line, end=""); continue
+        if m.get("type") == "assistant":
+            for c in m.get("message", {}).get("content", []):
+                if c.get("type") == "text" and c["text"].strip():
+                    print("[agent] " + c["text"].strip()[:2000])
+                elif c.get("type") == "tool_use":
+                    i = c.get("input", {})
+                    print("[tool]  " + c["name"] + " " + str(i.get("command") or i.get("file_path") or i.get("url") or i.get("pattern") or "")[:300])
+        elif m.get("type") == "user":
+            for c in (m.get("message", {}).get("content") or []):
+                if isinstance(c, dict) and c.get("is_error"):
+                    print("[denied/error] " + str(c.get("content"))[:300])
+        elif m.get("type") == "result":
+            print(f"[result] {m.get('subtype')} · turns {m.get('num_turns')} · {round((m.get('duration_ms') or 0)/1000)}s")
+            if m.get("is_error"):
+                sys.exit(1)
   DENY_TOOLS: >-
     Bash(kubectl:*),Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),
     Bash(helm rollback:*),Bash(helm test:*),Bash(minikube:*),Bash(kind:*),Bash(k9s:*),
@@ -194,33 +216,30 @@ jobs:
           helm repo update tractusx-dev
           helm search repo tractusx-dev --versions -o json > "$UPGRADE_DIR/available-charts.json"
       - name: Run Release Planner (phase plan)
-        uses: anthropics/claude-code-action@v1
         env:
-          GH_TOKEN: ${{ github.token }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          show_full_output: true
-          prompt: |
-            You are the Release Planner. Phase: plan.
-            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-            You MUST save <DIR>/release.json, <DIR>/plan.json, <DIR>/plan.md and <DIR>/tasks.json with the Write tool.
-            Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
-          claude_args: >-
-            --model ${{ env.CLAUDE_MODEL }}
-            --max-turns 100
-            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)"
-            --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}"
+          AGENT_PROMPT: |
+              You are the Release Planner. Phase: plan.
+              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+              You MUST save <DIR>/release.json, <DIR>/plan.json, <DIR>/plan.md and <DIR>/tasks.json with the Write tool.
+              Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
+        run: |
+          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+          set -o pipefail
+          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
+            --model ${{ env.CLAUDE_MODEL }} --max-turns 100 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)" --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
+            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
       - name: Gate — release read, plan valid, no chart edits
         run: |
           echo "files written by the Release Planner:"; ls -1 "$UPGRADE_DIR" | sed 's/^/  /'
@@ -274,35 +293,33 @@ jobs:
           command -v kubeconform >/dev/null || curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-$A.tar.gz" | $S tar -xz -C /usr/local/bin kubeconform
           echo "K8S_VERSION=$(jq -r '.kubernetes_version // ""' "$UPGRADE_DIR/release.json")" >> "$GITHUB_ENV"
       - name: Run Chart Updater
-        uses: anthropics/claude-code-action@v1
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           UPGRADE_DIR: ${{ env.UPGRADE_DIR }}
           K8S_VERSION: ${{ env.K8S_VERSION }}
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          show_full_output: true
-          prompt: |
-            You are the Chart Updater.
-            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-            Kubernetes version <KUBERNETES_VERSION>: ${{ env.K8S_VERSION }}
-            You MUST save <DIR>/update-result.json with the Write tool.
-            Read .claude/agents/00-shared-rules.md, then .claude/agents/02-chart-updater.md. Follow them exactly.
-          claude_args: >-
-            --model ${{ env.CLAUDE_MODEL }}
-            --max-turns 120
-            --allowedTools "Read,Glob,Grep,Edit(charts/**),Edit(docs/upgrade/**),Write(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py apply:*),Bash(python3 .github/upgrade/upgrade_tools.py:*),Bash(bash .github/upgrade/validate.sh),Bash(helm lint:*),Bash(helm template:*),Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(git diff:*),Bash(git show:*)"
-            --disallowedTools "Write(charts/**),${{ env.DENY_TOOLS }}"
+          AGENT_PROMPT: |
+              You are the Chart Updater.
+              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+              Kubernetes version <KUBERNETES_VERSION>: ${{ env.K8S_VERSION }}
+              You MUST save <DIR>/update-result.json with the Write tool.
+              Read .claude/agents/00-shared-rules.md, then .claude/agents/02-chart-updater.md. Follow them exactly.
+        run: |
+          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+          set -o pipefail
+          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
+            --model ${{ env.CLAUDE_MODEL }} --max-turns 120 --allowedTools "Read,Glob,Grep,Edit(charts/**),Edit(docs/upgrade/**),Write(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py apply:*),Bash(python3 .github/upgrade/upgrade_tools.py:*),Bash(bash .github/upgrade/validate.sh),Bash(helm lint:*),Bash(helm template:*),Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(git diff:*),Bash(git show:*)" --disallowedTools "Write(charts/**),${{ env.DENY_TOOLS }}" \
+            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
       - name: Gate — every planned change applied; only planned changes; final validation
         if: ${{ always() }}
         run: |
@@ -356,32 +373,31 @@ jobs:
       - name: Snapshot
         run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.before || true
       - name: Run Security Reviewer
-        uses: anthropics/claude-code-action@v1
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          prompt: |
-            You are the Security Reviewer.
-            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-            The full change set is in <DIR>/changes.diff (read it with the Read tool).
-            You MUST save <DIR>/security-report.json and <DIR>/security-report.md with the Write tool.
-            Read .claude/agents/00-shared-rules.md, then .claude/agents/03-security-reviewer.md. Follow them exactly.
-          claude_args: >-
-            --model ${{ env.CLAUDE_MODEL }}
-            --max-turns 80
-            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git show:*),Bash(yq:*),Bash(jq:*)"
-            --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),Edit(.github/**),Write(.github/**),${{ env.DENY_TOOLS }}"
+          AGENT_PROMPT: |
+              You are the Security Reviewer.
+              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+              The full change set is in <DIR>/changes.diff (read it with the Read tool).
+              You MUST save <DIR>/security-report.json and <DIR>/security-report.md with the Write tool.
+              Read .claude/agents/00-shared-rules.md, then .claude/agents/03-security-reviewer.md. Follow them exactly.
+        run: |
+          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+          set -o pipefail
+          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
+            --model ${{ env.CLAUDE_MODEL }} --max-turns 80 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git show:*),Bash(yq:*),Bash(jq:*)" --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),Edit(.github/**),Write(.github/**),${{ env.DENY_TOOLS }}" \
+            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
       - name: Gate — Security Reviewer wrote only its report
         run: |
           git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.after || true
@@ -439,32 +455,30 @@ jobs:
       - name: Snapshot
         run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.before || true
       - name: Run Release Planner (phase final)
-        uses: anthropics/claude-code-action@v1
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          show_full_output: true
-          prompt: |
-            You are the Release Planner. Phase: final.
-            Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-            Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-            All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-            Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-            Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-            Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-            Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-            Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-            Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-            Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-            You MUST save <DIR>/summary.md and <DIR>/status.json with the Write tool (save them as files; do not only print them).
-            Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
-          claude_args: >-
-            --model ${{ env.CLAUDE_MODEL }}
-            --max-turns 50
-            --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git apply --check:*),Bash(git log:*),Bash(jq:*)"
-            --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}"
+          AGENT_PROMPT: |
+              You are the Release Planner. Phase: final.
+              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
+              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
+              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
+              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
+              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
+              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
+              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
+              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
+              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
+              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
+              You MUST save <DIR>/summary.md and <DIR>/status.json with the Write tool (save them as files; do not only print them).
+              Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
+        run: |
+          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+          set -o pipefail
+          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
+            --model ${{ env.CLAUDE_MODEL }} --max-turns 50 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Bash(git diff:*),Bash(git apply --check:*),Bash(git log:*),Bash(jq:*)" --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
+            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
       - name: Gate — Release Planner wrote only under the working directory
         run: |
           git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.after || true
