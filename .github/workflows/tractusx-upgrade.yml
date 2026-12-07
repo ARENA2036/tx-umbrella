@@ -125,7 +125,7 @@ jobs:
       - name: Guard — no uncommitted chart changes
         run: |
           dirty=$(git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' \
-                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
+                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(upgrade|staging)\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
           [ -z "$dirty" ] || { echo "::error::Uncommitted changes outside the upgrade tooling. Commit or stash them first:"; echo "$dirty"; exit 1; }
           echo "No uncommitted chart changes (OK)"
       - uses: actions/setup-python@v5

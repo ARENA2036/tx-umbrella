@@ -25,7 +25,7 @@ STATUSES = {"verified", "unresolved", "reverted", "applied", "skipped"}
 ACTIVE = {"verified", "applied"}
 SEVERITIES = {"blocker", "high", "medium", "info"}
 # Upgrade tooling and run outputs: never Helm configuration, may stay uncommitted.
-TOOLING = re.compile(r"^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$")
+TOOLING = re.compile(r"^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(upgrade|staging)\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$")
 
 
 def evidence_ok(url, change):
