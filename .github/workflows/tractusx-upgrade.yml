@@ -1,11 +1,14 @@
 name: Tractus-X release upgrade (Claude agents)
+run-name: >-
+  ${{ inputs.target_release && format('Tractus-X upgrade to {0} · {1}', inputs.target_release, github.ref_name)
+  || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
 
 # Upgrades this repository's Helm charts to a Tractus-X release with three Claude agents:
 #   Release Planner (read release notes, plan; summary + status) · Chart Updater (change, validate, repair)
 #   Security Reviewer (risks, read-only)
 # Claude Code is called directly (works on push, workflow_dispatch and act). Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
 # Runs only from an authorized branch. The agents commit and push nothing; nothing is ever deployed, merged or opened as PR.
-# Results: GitHub -> artifact `tractusx-upgrade-<release>` AND a NEW branch upgrade/tractusx-<release>-run<N>, pushed by
+# Results: GitHub -> artifact `tractusx-upgrade-<release>` AND the branch upgrade/tractusx-<release> (new, or a new commit on top), pushed by
 #          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
 #          never writes to them: no push, no merge, no pull request.
 #          Local act -> uncommitted changes in your working tree, no branch.
@@ -90,7 +93,7 @@ env:
 jobs:
   # ===================================================================== 1. start + tools
   prepare:
-    name: "Start · authorize branch · install Helm, Node.js, Claude Code"
+    name: "1 · Start — checks & tools"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -183,7 +186,7 @@ jobs:
 
   # ===================================================================== 2. Release Planner · plan
   planner:
-    name: "Agent 1 · Release Planner — read release notes, plan"
+    name: "2 · Release Planner — plan"
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -261,7 +264,7 @@ jobs:
 
   # ===================================================================== 3. Chart Updater
   updater:
-    name: "Agent 2 · Chart Updater — change, validate, repair"
+    name: "3 · Chart Updater — change & validate"
     needs: [prepare, planner]
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -344,7 +347,7 @@ jobs:
 
   # ===================================================================== 4. Security Reviewer
   security:
-    name: "Agent 3 · Security Reviewer — check risks"
+    name: "4 · Security Reviewer — risks"
     needs: [prepare, updater]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -411,7 +414,7 @@ jobs:
 
   # ===================================================================== 5. Release Planner · final
   final:
-    name: "Agent 1 · Release Planner — summary, status, release notes & checks"
+    name: "5 · Release notes & status"
     needs: [prepare, updater, security]
     if: ${{ always() && needs.updater.result == 'success' }}
     runs-on: ubuntu-latest
@@ -491,7 +494,24 @@ jobs:
           python3 "$TOOLS/upgrade_tools.py" status --dir "$UPGRADE_DIR" | tee /tmp/status.txt
           python3 "$TOOLS/upgrade_tools.py" release-notes --dir "$UPGRADE_DIR"
           echo "status=$(jq -r .status "$UPGRADE_DIR/status.json")" >> "$GITHUB_OUTPUT"
-          { echo "## $(head -1 /tmp/status.txt) — details in CHECKS.md"; echo; cat "$UPGRADE_DIR/RELEASE-NOTES.md"; } >> "$GITHUB_STEP_SUMMARY"   # diagrams render here
+          D="$UPGRADE_DIR"
+          ICON=$(jq -r '{"COMPLETE":"✅","COMPLETE_WITH_BLOCKERS":"⚠️","FAILED":"❌"}[.status] // "❔"' "$D/status.json")
+          {
+            echo "## $ICON Tractus-X $RELEASE upgrade: $(jq -r .status "$D/status.json")"
+            echo
+            echo "| | |"; echo "|---|---|"
+            echo "| Chart versions changed | $(jq '[.changes[]|select(.action=="set" and .status=="applied")]|length' "$D/plan.json") |"
+            echo "| Settings moves in values files | $(jq '[.changes[]|select(.action=="migrate" and .status=="applied")]|length' "$D/plan.json") |"
+            echo "| Checks passed | $(jq '[.checks[]|select(.status=="pass")]|length' "$D/validation.json") / $(jq '.checks|length' "$D/validation.json") |"
+            echo "| Open items (blocker/high) | $(jq '.unresolved|length' "$D/plan.json") ($(jq '[.unresolved[]|select(.severity=="blocker" or .severity=="high")]|length' "$D/plan.json")) |"
+            echo "| Security findings (critical/high) | $(jq '.findings|length' "$D/security-report.json" 2>/dev/null || echo 0) ($(jq '[.findings[]|select(.severity=="critical" or .severity=="high")]|length' "$D/security-report.json" 2>/dev/null || echo 0)) |"
+            echo
+            jq -r '.reasons[]? | "- " + .' "$D/status.json"
+            echo
+            echo "What needs a person: **CHECKS.md** in the result branch or the download. Nothing was deployed."
+            echo
+            cat "$D/RELEASE-NOTES.md"
+          } >> "$GITHUB_STEP_SUMMARY"   # diagrams render here
       - name: Upload results (release notes, checks, patch, status, changed charts)
         uses: actions/upload-artifact@v4
         with:
@@ -507,7 +527,7 @@ jobs:
 
   # ===================================================================== 6. result branch (GitHub only, no agent)
   publish:
-    name: "Result branch · push the upgrade to a NEW branch (no PR, no merge)"
+    name: "6 · Result branch (no PR, no merge)"
     needs: [prepare, final]
     if: ${{ needs.final.result == 'success' }}
     runs-on: ubuntu-latest
@@ -517,7 +537,7 @@ jobs:
     env:
       RELEASE: ${{ needs.prepare.outputs.release }}
       UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}-run${{ github.run_number }}
+      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
     steps:
       - name: Skip under act (local runs leave the changes in your working tree)
         if: ${{ env.ACT }}
@@ -531,33 +551,44 @@ jobs:
         with:
           name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
           path: /tmp/result
-      - name: Create the result branch from the source commit and push it
+      - name: Create or update the result branch and push it
         if: ${{ !env.ACT }}
         run: |
           case "$RESULT_BRANCH" in develop|main|master|*/develop|*/main|*/master) echo "::error::refusing '$RESULT_BRANCH'"; exit 1 ;; esac
           [[ "$RESULT_BRANCH" == upgrade/tractusx-* ]] || { echo "::error::unexpected branch name '$RESULT_BRANCH'"; exit 1; }
-          if git ls-remote --exit-code --heads origin "$RESULT_BRANCH" >/dev/null; then
-            echo "::error::Branch $RESULT_BRANCH already exists - it is never overwritten"; exit 1
-          fi
           RES=$(dirname "$(find /tmp/result -path "*/$UPGRADE_DIR/upgrade.patch" | head -1)")
           [ -s "$RES/upgrade.patch" ] || { echo "::error::upgrade.patch not found in the results"; exit 1; }
           BASE=$(cat "$RES/base-sha.txt")
           STATUS=$(jq -r .status "$RES/status.json")
-          git switch -c "$RESULT_BRANCH" "$BASE"
+          # build the result: the source commit + the upgrade patch + the reports
+          git switch -q --discard-changes --detach "$BASE"
           git apply --index "$RES/upgrade.patch"
           mkdir -p "$UPGRADE_DIR"
           for f in RELEASE-NOTES.md CHECKS.md status.json plan.md security-report.md; do
             [ -f "$RES/$f" ] && cp "$RES/$f" "$UPGRADE_DIR/"
           done
           git add -- "$UPGRADE_DIR"
-          echo "files in the result commit:"; git diff --cached --name-only | sed 's/^/  /'
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -q -m "chore: upgrade Helm charts to Tractus-X $RELEASE ($STATUS)" \
-                      -m "Created by the Tractus-X release upgrade workflow, run ${{ github.run_number }}. Source: ${{ github.ref_name }} @ $BASE." \
-                      -m "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not deployed, not merged."
-          # push exactly this one new branch; no force, no other refs
-          git push origin "HEAD:refs/heads/$RESULT_BRANCH"
+          TREE=$(git write-tree)
+          # one branch per release: new branch from the source commit, or a new commit on top of the existing one
+          if git fetch -q origin "refs/heads/$RESULT_BRANCH:refs/remotes/origin/$RESULT_BRANCH" 2>/dev/null; then
+            PARENT=$(git rev-parse "origin/$RESULT_BRANCH"); WHAT="updated"
+            if [ "$(git rev-parse "$PARENT^{tree}")" = "$TREE" ]; then
+              echo "Result branch $RESULT_BRANCH already has exactly this result - nothing to push"
+              echo "## Result branch: \`$RESULT_BRANCH\` - unchanged (same result as before)" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+          else
+            PARENT=$BASE; WHAT="created"
+          fi
+          MSG=$(printf '%s\n\n%s\n%s' "chore: upgrade Helm charts to Tractus-X $RELEASE ($STATUS)" \
+            "Run ${{ github.run_number }} of the Tractus-X release upgrade workflow. Source: ${{ github.ref_name }} @ $BASE." \
+            "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not deployed, not merged.")
+          COMMIT=$(GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+                   GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+                   git commit-tree "$TREE" -p "$PARENT" -m "$MSG")
+          echo "files changed by this run:"; git diff --name-only "$PARENT" "$COMMIT" | sed 's/^/  /'
+          # push exactly this one branch, fast-forward only (no force); the push fails if someone else changed it meanwhile
+          git push origin "$COMMIT:refs/heads/$RESULT_BRANCH"
           URL="${{ github.server_url }}/${{ github.repository }}/tree/$RESULT_BRANCH"
-          { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL)"; echo;
+          { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL) ($WHAT)"; echo;
             echo "Status **$STATUS**. No pull request was created and nothing was merged. Read \`$UPGRADE_DIR/CHECKS.md\` before you use it."; } >> "$GITHUB_STEP_SUMMARY"
-          echo "pushed $RESULT_BRANCH ($STATUS): $URL"
+          echo "$WHAT $RESULT_BRANCH ($STATUS): $URL"
