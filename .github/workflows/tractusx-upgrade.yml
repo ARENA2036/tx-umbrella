@@ -1,4 +1,4 @@
-name: Tractus-X release upgrade (Claude agents)
+name: Tractus-X release upgrade
 run-name: >-
   ${{ inputs.target_release && format('Tractus-X upgrade to {0} · {1}', inputs.target_release, github.ref_name)
   || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
