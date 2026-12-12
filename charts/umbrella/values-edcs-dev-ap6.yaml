@@ -1192,13 +1192,14 @@ connectorOne:
       nameOverride: connector-1
       fullnameOverride: connector-1
       participant:
-        id: BPNL000000000065
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL000000000065
+        bpnl: BPNL000000000065
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -1363,13 +1364,14 @@ connectorTwo:
       nameOverride: connector-2
       fullnameOverride: connector-2
       participant:
-        id: BPNL00000000052O
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000000052O
+        bpnl: BPNL00000000052O
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -1534,13 +1536,14 @@ connectorThree:
       nameOverride: connector-3
       fullnameOverride: connector-3
       participant:
-        id: BPNL00000000061Z
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000000061Z
+        bpnl: BPNL00000000061Z
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -1705,13 +1708,14 @@ connectorFour:
       nameOverride: connector-4
       fullnameOverride: connector-4
       participant:
-        id: BPNL00000000071A
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000000071A
+        bpnl: BPNL00000000071A
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -2212,13 +2216,14 @@ dataconsumerOne:
     tractusx-connector:
       nameOverride: dataconsumer-edc
       participant:
-        id: BPNL00000003AZQP
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003AZQP
+        bpnl: BPNL00000003AZQP
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -2307,13 +2312,14 @@ tx-data-provider:
     tractusx-connector:
       nameOverride: dataprovider-edc
       participant:
-        id: BPNL00000003AYRE
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003AYRE
+        bpnl: BPNL00000003AYRE
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token
@@ -2479,13 +2485,14 @@ dataconsumerTwo:
     tractusx-connector:
       nameOverride: dataconsumer-2-edc
       participant:
-        id: BPNL00000003AVTH
-      iatp:
         id: did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003AVTH
+        bpnl: BPNL00000003AVTH
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.txcd.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.txcd.arena2036-x.de/oauth/token

@@ -29,16 +29,13 @@ tractusx-connector:
     vault: false
 
   # === Bring Your Own ===
-  iatp:
-    # -- Decentralized IDentifier (DID) of the connector
-    # @section -- Decentralized Claims Protocol (DCP, formerly IATP) Settings (Bring Your Own)
-    id: did:web:ssi-dim-wallet-stub.tx.test:BPNL00000003AZQP
+  dcp:
     # -- Configures the trusted issuers for this runtime
     # @section -- Decentralized Claims Protocol (DCP, formerly IATP) Settings (Bring Your Own)
     trustedIssuers:
       - did:web:ssi-dim-wallet-stub.tx.test:BPNL00000003CRHK
     sts:
-      dim:
+      div:
         # -- URL where connectors can request SI tokens
         # @section -- Decentralized Claims Protocol (DCP, formerly IATP) Settings (Bring Your Own)
         url: http://ssi-dim-wallet-stub.tx.test/api/sts
@@ -55,9 +52,13 @@ tractusx-connector:
           secret_alias: client-secret
 
   participant:
+    # -- Decentralized IDentifier (DID) of the connector
+    # @section -- Decentralized Claims Protocol (DCP, formerly IATP) Settings (Bring Your Own)
+    id: did:web:ssi-dim-wallet-stub.tx.test:BPNL00000003AZQP
     # -- Business Partner Number (BPN) of the connector (required in 0.11.0+ via tractusx.edc.participant.bpn)
     # @section -- Decentralized Claims Protocol (DCP, formerly IATP) Settings (Bring Your Own)
-    id: BPNL00000003AZQP
+    bpnl: BPNL00000003AZQP
+    # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
 
   controlplane:
     # -- (map) Extra environment variables that will be pass onto deployment pods

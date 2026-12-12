@@ -363,9 +363,9 @@ bpdm:
 dataconsumerOne:
   dataspace-connector-bundle:
     tractusx-connector:
-      iatp:
+      dcp:
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.tx.test/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.tx.test/oauth/token
@@ -408,9 +408,9 @@ dataconsumerOne:
 tx-data-provider:
   dataspace-connector-bundle:
     tractusx-connector:
-      iatp:
+      dcp:
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.tx.test/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.tx.test/oauth/token
@@ -480,9 +480,9 @@ semantic-hub:
 dataconsumerTwo:
   dataspace-connector-bundle:
     tractusx-connector:
-      iatp:
+      dcp:
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.tx.test/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.tx.test/oauth/token
