@@ -1,4 +1,4 @@
-name: Tractus-X release upgrade
+name: Tractus-X release upgrade (Claude agents)
 run-name: >-
   ${{ inputs.target_release && format('Tractus-X upgrade to {0} · {1}', inputs.target_release, github.ref_name)
   || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
@@ -21,12 +21,12 @@ on:
         description: 'Release to upgrade to, e.g. 26.09'
         required: true
       check_mode:
-        description: 'target-only = read only that release; full-path = also every release in between'
+        description: 'Versions always include skipped releases. full-path = also their known issues (recommended when skipping releases)'
         type: choice
         options: [target-only, full-path]
         default: target-only
       add_new_components:
-        description: 'Add components new in the release to the umbrella, disabled by default'
+        description: 'Add every release component with a Helm chart that you do not use yet, switched off (enabled: false)'
         type: boolean
         default: true
       baseline_release:

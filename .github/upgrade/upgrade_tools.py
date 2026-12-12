@@ -439,11 +439,12 @@ def _write_release_notes(r):
         for c in newc:
             w(f"| {_cell(c.get('component'))} | `{_cell(c.get('file'))}` | `{_cell(c.get('path'))}` ({_cell(c.get('status'))}) |")
     prods = rel.get("products", [])
-    used_charts = {c.get("chart") for c in r["plan"].get("components", [])} | {c.get("component") for c in ver}
+    used_charts = ({c.get("chart") for c in r["plan"].get("components", [])} | {c.get("component") for c in ver}
+                   | {c.get("component") for c in newc})
     others = [p_ for p_ in prods if not any(x.get("chart") in used_charts for x in p_.get("charts", []))]
     if others:
         w("")
-        _details(w, f"Also in release {release}, not used in your charts ({len(others)})", [
+        _details(w, f"Also in release {release}, not added - no Helm chart, chart unclear, or adding switched off ({len(others)})", [
             "| Component | Helm chart | Section |", "|---|---|---|"] + [
             f"| {_cell(p_.get('component'))} | {_cell(_chart_list(p_))} | {_cell(p_.get('section'))} |"
             for p_ in others])
@@ -573,7 +574,7 @@ def _write_checks(r):
         w(f"Tractus-X tested release {release} on Kubernetes {rel['kubernetes_version']}"
           + (f" with PostgreSQL ≥ {rel['postgresql_min']}" if rel.get("postgresql_min") else "") + ".\n")
     if rel.get("skipped_releases"):
-        w(f"Releases not read (target-only mode): {', '.join(rel['skipped_releases'])}.\n")
+        w(f"Releases between your baseline and the target, read for their versions: {', '.join(rel['skipped_releases'])}.\n")
     sm = os.path.join(d, "summary.md")
     if os.path.exists(sm) and os.path.getsize(sm):
         w("## Summary from the Release Planner\n")

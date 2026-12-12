@@ -1,8 +1,8 @@
 {
   "ref": "refs/heads/chore/tractusx-upgrade-automation",
   "inputs": {
-    "target_release": "26.12",
-    "check_mode": "target-only",
+    "target_release": "26.09",
+    "check_mode": "full-path",
     "baseline_release": "auto",
     "add_new_components": true
   }

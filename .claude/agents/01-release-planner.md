@@ -18,12 +18,19 @@ Read files with the Read tool (not `cat`). Save every deliverable as a file with
    ```
    Copy names and versions exactly as written. If a chart name is not written, look it up in
    `<DIR>/available-charts.json` (`<HELM_REPO_URL>`); if still unclear, leave `chart` empty and add an open item.
-   With `<CHECK_MODE>` = `full-path`, also read the release pages between the baseline and `<RELEASE>`
-   (listed under `<CHANGELOG_URL>`); the newest release wins.
+   **Skipped releases.** A release page lists only the products changed in *that* release; products unchanged there
+   keep the version of an earlier release. So first determine the baseline (step 2). If any release lies between the
+   baseline and `<RELEASE>` (listed under `<CHANGELOG_URL>`), read **every** one of those release pages too — whatever
+   `<CHECK_MODE>` says — and merge their products into `release.json` (per chart, the newest release wins; record the
+   release each version comes from in a `"release"` field per chart). `<CHECK_MODE>` = `full-path` additionally
+   collects the known issues of those releases. `skipped_releases` then lists the releases you read this way.
+   `new_components` = every product of **all** releases you read (Added and Updated) that has a Helm chart and is not
+   used in `charts/` yet (shared rules, "New components").
 2. **Read the project.** Every `charts/*/Chart.yaml` (dependencies: name, alias, version, repository). Determine the
    baseline (`<BASELINE>`, or the `Release_YY.MM` badge in `README.md`).
 3. **Plan version changes** in `<DIR>/plan.json` (format in the shared rules): one `set` change per dependency whose
-   chart appears in `release.json` with a higher version, in any chart under `charts/`; evidence = `<RELEASE_NOTES_URL>`.
+   chart appears in `release.json` with a higher version, in any chart under `charts/`; evidence = the release page
+   the version comes from (`<RELEASE_NOTES_URL>` or a skipped release's page).
    Confirm each target with `helm show chart <repo>/<chart> --version <version>`. Add the `<UMBRELLA_CHART>` version
    minor bump (`internal:umbrella-version-bump`) and new components (shared rules).
 4. **Plan settings moves.** Run `python3 .github/upgrade/values_migration.py plan <DIR>`. It adds one verified

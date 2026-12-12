@@ -13,7 +13,7 @@ Three agents upgrade this repository's Helm charts to a Tractus-X release:
 |---|---|
 | `<RELEASE>` | target release (format `YY.MM`) |
 | `<BASELINE>` | current release of the repository, or `auto` (read the `Release_YY.MM` badge in `README.md`) |
-| `<CHECK_MODE>` | `target-only` (read only the target's release notes) or `full-path` (also every release in between) |
+| `<CHECK_MODE>` | `target-only` or `full-path`. Versions always come from every release between the baseline and the target (a release page lists only what changed in it); `full-path` also collects the known issues of those releases |
 | `<ADD_NEW_COMPONENTS>` | `true` / `false` |
 | `<DIR>` | working directory for all results, e.g. `docs/upgrade/<RELEASE>` |
 | `<RELEASE_NOTES_URL>` | the official release notes page of `<RELEASE>` |
@@ -90,8 +90,12 @@ A pinned image tag of a Tractus-X component is set to that component's app versi
 never changed — the Security Reviewer reports them.
 
 ## New components
-With `<ADD_NEW_COMPONENTS>` = `true`, a product from the release's "Added" table that has a verified Helm chart and is
-not used yet is added **disabled**: one dependency in `<UMBRELLA_CHART>/Chart.yaml` (`condition: <name>.enabled`,
+With `<ADD_NEW_COMPONENTS>` = `true`, **every** product of the releases you read (target and skipped; "Added" **and**
+"Updated" tables) that has a verified Helm chart in `<HELM_REPO_URL>` and is not a dependency of any chart under
+`charts/` yet is added **disabled** — using the newest version among those releases. A product without a Helm chart
+(e.g. a KIT, SDK or test tool) is only listed. If its chart name is not written in the release notes, take it from
+`<DIR>/available-charts.json` only when exactly one chart clearly matches; otherwise list it as an open item instead
+of guessing. Each one is added: one dependency in `<UMBRELLA_CHART>/Chart.yaml` (`condition: <name>.enabled`,
 repository `<HELM_REPO_URL>` without `index.yaml`) and `<name>: {enabled: false}` in `<UMBRELLA_CHART>/values.yaml`
 (two `add` changes, `kind: new-component`). Never bump the `version` of local charts referenced via `file://`; only
 `<UMBRELLA_CHART>/Chart.yaml` `version` is bumped.
