@@ -16,6 +16,8 @@ Read files with the Read tool (not `cat`). Save every deliverable as a file with
     "new_components": ["<products of the Added table>"],
     "skipped_releases": ["<CHECK_MODE target-only: releases between the baseline and <RELEASE>, from <CHANGELOG_URL>>"]}
    ```
+   **Write `release.json` right after reading the target page**, then update it after each further page you read — so
+   a run that stops early still leaves what was read. Read each page once; do not fetch the same page twice.
    Copy names and versions exactly as written. If a chart name is not written, look it up in
    `<DIR>/available-charts.json` (`<HELM_REPO_URL>`); if still unclear, leave `chart` empty and add an open item.
    **Skipped releases.** A release page lists only the products changed in *that* release; products unchanged there

@@ -36,7 +36,7 @@ while read -r repo; do
 done < <(for cy in charts/*/Chart.yaml; do yq -r '.dependencies[].repository // ""' "$cy"; done | sort -u)
 helm repo update >/dev/null 2>&1 || true
 
-# Build every local chart bottom-up (bundles -> tx-data-provider -> umbrella), then lint each one.
+# Build every local chart bottom-up (charts used by others first, the umbrella chart last), then lint each one.
 ORDER=$(python3 - <<'PY'
 import glob, os, yaml
 deps = {}

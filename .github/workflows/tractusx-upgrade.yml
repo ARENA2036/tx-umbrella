@@ -242,7 +242,7 @@ jobs:
           [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
           set -o pipefail
           claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
-            --model ${{ env.CLAUDE_MODEL }} --max-turns 100 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)" --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
+            --model ${{ env.CLAUDE_MODEL }} --max-turns 160 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)" --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
             | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
       - name: Gate — release read, plan valid, no chart edits
         run: |
