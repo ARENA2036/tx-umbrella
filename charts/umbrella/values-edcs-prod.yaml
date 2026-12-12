@@ -1187,13 +1187,14 @@ dataconsumerOne:
     tractusx-connector:
       nameOverride: dataconsumer-edc
       participant:
-        id: BPNL00000003AZQP
-      iatp:
         id: did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003AZQP
+        bpnl: BPNL00000003AZQP
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/oauth/token
@@ -1282,13 +1283,14 @@ tx-data-provider:
     tractusx-connector:
       nameOverride: dataprovider-edc
       participant:
-        id: BPNL00000003AYRE
-      iatp:
         id: did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003AYRE
+        bpnl: BPNL00000003AYRE
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/oauth/token
@@ -1454,13 +1456,14 @@ dataconsumerTwo:
     tractusx-connector:
       nameOverride: dataconsumer-2-edc
       participant:
-        id: BPNL00000003AVTH
-      iatp:
         id: did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003AVTH
+        bpnl: BPNL00000003AVTH
+        # TODO(Tractus-X upgrade): tractusx-connector 0.13.0 adds 'participant.contextId' (upstream default 'UUID CHANGEME') - set it if your setup needs it
+      dcp:
         trustedIssuers:
           - did:web:ssi-dim-wallet-stub.prod.arena2036-x.de:BPNL00000003CRHK
         sts:
-          dim:
+          div:
             url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/api/sts
           oauth:
             token_url: https://ssi-dim-wallet-stub.prod.arena2036-x.de/oauth/token

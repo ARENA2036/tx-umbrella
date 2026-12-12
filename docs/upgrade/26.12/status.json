@@ -1,0 +1,13 @@
+{
+  "status": "COMPLETE_WITH_BLOCKERS",
+  "computed": "COMPLETE_WITH_BLOCKERS",
+  "agent_status": "COMPLETE_WITH_BLOCKERS",
+  "reasons": [
+    "All planned changes applied (C001-C016, M001-M028); preservation check ok with no violations; validation passed (helm lint, template, kubeconform) with no failures; upgrade.patch applies cleanly in reverse.",
+    "Blocker open items remain: U001 (bpdm country catalogue must match before upgrade) and U002 (bpdm alternative headquarter remediation / unique site names) are data migrations that a person must do.",
+    "High open items remain: U003-U009 (bpdm 7.x removed settings still set in values.yaml and overlays) and U011 (connector 0.13.0 needs participant.bpnl, participant.contextId, dcp.sts.oauth.*).",
+    "High security findings remain: S001 (test management API key on publicly exposed prod EDC management endpoint) and S002 (plain-text passwords and client secrets in prod overlays); both pre-date the upgrade.",
+    "10 blocker/high unresolved item(s)",
+    "2 critical/high security finding(s)"
+  ]
+}
