@@ -34,10 +34,10 @@ on:
         default: auto
         required: true
   # Start from GitHub without the workflow being on the default branch: push your own branch with a changed
-  # .github/upgrade/upgrade-request.env (the release to upgrade to). Other pushes do not start it.
+  # .act/upgrade_event.json (the same file act uses locally). Other pushes do not start it.
   push:
     branches: ['main', 'develop', 'chore/**', 'feature/**', 'fix/**', 'upgrade/**']
-    paths: ['.github/upgrade/upgrade-request.env']
+    paths: ['.act/upgrade_event.json']
 
 concurrency:
   group: tractusx-upgrade-${{ github.ref_name }}
@@ -93,7 +93,7 @@ env:
 jobs:
   # ===================================================================== 1. start + tools
   prepare:
-    name: "1 · Start — checks & tools"
+    name: "Start · checks & tools"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -125,7 +125,7 @@ jobs:
       - name: Guard — no uncommitted chart changes
         run: |
           dirty=$(git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' \
-                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(upgrade|staging)\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
+                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
           [ -z "$dirty" ] || { echo "::error::Uncommitted changes outside the upgrade tooling. Commit or stash them first:"; echo "$dirty"; exit 1; }
           echo "No uncommitted chart changes (OK)"
       - uses: actions/setup-python@v5
@@ -148,7 +148,7 @@ jobs:
         run: |
           npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
           echo "node $(node --version) · $(helm version --short) · claude $(claude --version 2>/dev/null | head -1)"
-      - name: Read the request (form inputs, or .github/upgrade/upgrade-request.env on push)
+      - name: Read the request (form inputs, or .act/upgrade_event.json on push)
         id: req
         env:
           EVENT: ${{ github.event_name }}
@@ -158,10 +158,11 @@ jobs:
           IN_BASE: ${{ inputs.baseline_release }}
         run: |
           if [ "$EVENT" = "push" ]; then
-            F=.github/upgrade/upgrade-request.env
-            test -s "$F" || { echo "::error::$F missing"; exit 1; }
-            get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$F" | tail -1 | tr -d "\r\"' "; }
-            IN_RELEASE=$(get TARGET_RELEASE); IN_MODE=$(get CHECK_MODE); IN_NEW=$(get ADD_NEW_COMPONENTS); IN_BASE=$(get BASELINE_RELEASE)
+            F=.act/upgrade_event.json
+            jq -e . "$F" >/dev/null || { echo "::error::$F missing or not valid JSON"; exit 1; }
+            IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
+            IN_NEW=$(jq -r 'if .inputs.add_new_components == null then "" else (.inputs.add_new_components|tostring) end' "$F")
+            IN_BASE=$(jq -r '.inputs.baseline_release // empty' "$F")
           fi
           IN_MODE=${IN_MODE:-target-only}; IN_NEW=${IN_NEW:-true}; IN_BASE=${IN_BASE:-auto}
           [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || { echo "::error::CHECK_MODE must be target-only or full-path"; exit 1; }
@@ -186,7 +187,7 @@ jobs:
 
   # ===================================================================== 2. Release Planner · plan
   planner:
-    name: "2 · Release Planner — plan"
+    name: "Agent 1 · Release Planner · plan"
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -264,7 +265,7 @@ jobs:
 
   # ===================================================================== 3. Chart Updater
   updater:
-    name: "3 · Chart Updater — change & validate"
+    name: "Agent 2 · Chart Updater"
     needs: [prepare, planner]
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -347,7 +348,7 @@ jobs:
 
   # ===================================================================== 4. Security Reviewer
   security:
-    name: "4 · Security Reviewer — risks"
+    name: "Agent 3 · Security Reviewer"
     needs: [prepare, updater]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -414,7 +415,7 @@ jobs:
 
   # ===================================================================== 5. Release Planner · final
   final:
-    name: "5 · Release notes & status"
+    name: "Agent 1 · Release Planner · summary"
     needs: [prepare, updater, security]
     if: ${{ always() && needs.updater.result == 'success' }}
     runs-on: ubuntu-latest
@@ -527,7 +528,7 @@ jobs:
 
   # ===================================================================== 6. result branch (GitHub only, no agent)
   publish:
-    name: "6 · Result branch (no PR, no merge)"
+    name: "Result branch · no PR, no merge"
     needs: [prepare, final]
     if: ${{ needs.final.result == 'success' }}
     runs-on: ubuntu-latest

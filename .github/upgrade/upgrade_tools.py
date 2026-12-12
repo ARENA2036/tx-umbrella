@@ -25,7 +25,7 @@ STATUSES = {"verified", "unresolved", "reverted", "applied", "skipped"}
 ACTIVE = {"verified", "applied"}
 SEVERITIES = {"blocker", "high", "medium", "info"}
 # Upgrade tooling and run outputs: never Helm configuration, may stay uncommitted.
-TOOLING = re.compile(r"^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(upgrade|staging)\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$")
+TOOLING = re.compile(r"^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$")
 
 
 def evidence_ok(url, change):
@@ -370,7 +370,12 @@ def _sources(r):
 
 
 def _chart_list(product):
-    return ", ".join(f"{x.get('chart') or '?'} {x.get('version')}" for x in product.get("charts", [])) or "no Helm chart"
+    parts = []
+    for x in product.get("charts", []):
+        t = f"{x.get('chart')} {x.get('version')}" if x.get("chart") else f"{x.get('version')} (chart name not in the release notes)"
+        if t not in parts:
+            parts.append(t)
+    return ", ".join(parts) or "no Helm chart"
 
 
 def _write_release_notes(r):
