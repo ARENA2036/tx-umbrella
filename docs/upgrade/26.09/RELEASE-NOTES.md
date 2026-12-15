@@ -5,7 +5,7 @@
 | From | 25.09 |
 | To | **26.09** |
 | Official release notes | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
-| Generated | 2026-12-12 16:49 UTC |
+| Generated | 2026-12-15 21:15 UTC |
 
 This document lists only **what changed with the release** and **what changed in your values files**. Checks, security findings and open items are in `CHECKS.md` next to this file.
 
@@ -18,25 +18,25 @@ flowchart LR
     subgraph BEFORE["Before · 25.09"]
         direction TB
         b_digital_twin_registry["Digital Twin Registry<br/>0.9.0"]
-        b_bpdm["Golden Record BPN Service<br/>6.2.0"]
-        b_tractusx_connector["Tractus-X Connector<br/>0.11.1"]
+        b_tractusx_connector["Tractus-X Connector (EDC)<br/>0.11.1"]
+        b_bpdm["Golden Record Business Partner Number (BPN) Service<br/>6.2.0"]
         b_bdrs_server_memory["BPN DID Resolution Service (BDRS)<br/>0.5.7"]
         b_sdfactory["Self Description (SD) Factory<br/>2.1.34"]
     end
     subgraph AFTER["After · 26.09"]
         direction TB
         a_digital_twin_registry["Digital Twin Registry<br/><b>0.13.0</b>"]
-        a_bpdm["Golden Record BPN Service<br/><b>7.1.0</b>"]
-        a_tractusx_connector["Tractus-X Connector<br/><b>0.13.0</b>"]
+        a_tractusx_connector["Tractus-X Connector (EDC)<br/><b>0.13.0</b>"]
+        a_bpdm["Golden Record Business Partner Number (BPN) Service<br/><b>7.1.0</b>"]
         a_bdrs_server_memory["BPN DID Resolution Service (BDRS)<br/><b>0.6.0</b>"]
         a_sdfactory["Self Description (SD) Factory<br/><b>2.1.35</b>"]
     end
     b_digital_twin_registry -->|"updated"| a_digital_twin_registry
     style a_digital_twin_registry fill:#e6f4ea,stroke:#2e7d32
-    b_bpdm -->|"updated"| a_bpdm
-    style a_bpdm fill:#e6f4ea,stroke:#2e7d32
     b_tractusx_connector -->|"updated"| a_tractusx_connector
     style a_tractusx_connector fill:#e6f4ea,stroke:#2e7d32
+    b_bpdm -->|"updated"| a_bpdm
+    style a_bpdm fill:#e6f4ea,stroke:#2e7d32
     b_bdrs_server_memory -->|"updated"| a_bdrs_server_memory
     style a_bdrs_server_memory fill:#e6f4ea,stroke:#2e7d32
     b_sdfactory -->|"updated"| a_sdfactory
@@ -46,8 +46,8 @@ flowchart LR
 | Component | Chart | File | Before | After | App version | Status | Source |
 |---|---|---|---|---|---|---|---|
 | Digital Twin Registry | `digital-twin-registry` | `charts/digital-twin-bundle/Chart.yaml` | 0.9.0 | **0.13.0** | 0.13.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
-| Golden Record BPN Service | `bpdm` | `charts/umbrella/Chart.yaml` | 6.2.0 | **7.1.0** | 7.5.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
-| Tractus-X Connector | `tractusx-connector` | `charts/dataspace-connector-bundle/Chart.yaml` | 0.11.1 | **0.13.0** | 0.13.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
+| Tractus-X Connector (EDC) | `tractusx-connector` | `charts/dataspace-connector-bundle/Chart.yaml` | 0.11.1 | **0.13.0** | 0.13.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
+| Golden Record Business Partner Number (BPN) Service | `bpdm` | `charts/umbrella/Chart.yaml` | 6.2.0 | **7.1.0** | 7.5.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-09/ |
 | BPN DID Resolution Service (BDRS) | `bdrs-server-memory` | `charts/umbrella/Chart.yaml` | 0.5.7 | **0.6.0** | 0.6.0 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-26-06 |
 | Self Description (SD) Factory | `sdfactory` | `charts/umbrella/Chart.yaml` | 2.1.34 | **2.1.35** | 2.1.26 | applied | https://eclipse-tractusx.github.io/blog-changelog/release-25-12 |
 
@@ -57,12 +57,14 @@ The umbrella chart version (`charts/umbrella/Chart.yaml`) moved from 3.14.0 to *
 
 | Component | File | Added |
 |---|---|---|
-| item-relationship-service | `charts/umbrella/Chart.yaml` | `dependencies[item-relationship-service]` (applied) |
-| item-relationship-service | `charts/umbrella/values.yaml` | `item-relationship-service` (applied) |
 | puris | `charts/umbrella/Chart.yaml` | `dependencies[puris]` (applied) |
 | puris | `charts/umbrella/values.yaml` | `puris` (applied) |
-| industry-core-hub | `charts/umbrella/Chart.yaml` | `dependencies[industry-core-hub]` (applied) |
-| industry-core-hub | `charts/umbrella/values.yaml` | `industry-core-hub` (applied) |
+| item-relationship-service | `charts/umbrella/Chart.yaml` | `dependencies[item-relationship-service]` (applied) |
+| item-relationship-service | `charts/umbrella/values.yaml` | `item-relationship-service` (applied) |
+| tractusx-identityhub | `charts/umbrella/Chart.yaml` | `dependencies[tractusx-identityhub]` (applied) |
+| tractusx-identityhub | `charts/umbrella/values.yaml` | `tractusx-identityhub` (applied) |
+| tractusx-issuerservice | `charts/umbrella/Chart.yaml` | `dependencies[tractusx-issuerservice]` (applied) |
+| tractusx-issuerservice | `charts/umbrella/values.yaml` | `tractusx-issuerservice` (applied) |
 
 <details>
 <summary><b>Also in release 26.09, not added - no Helm chart, chart unclear, or adding switched off (2)</b></summary>
@@ -70,7 +72,7 @@ The umbrella chart version (`charts/umbrella/Chart.yaml`) moved from 3.14.0 to *
 | Component | Helm chart | Section |
 |---|---|---|
 | Tractus-X Testlab | no Helm chart | Added |
-| Tractus-X SDK | no Helm chart | Updated |
+| Tractus-X Software Development Kit (SDK) | no Helm chart | Updated |
 
 </details>
 
@@ -79,7 +81,7 @@ The umbrella chart version (`charts/umbrella/Chart.yaml`) moved from 3.14.0 to *
 
 **9 values file(s)** changed. **28 block(s)** of settings were moved to new names — your own values (addresses, IDs, secrets) were kept, only the setting names changed.
 
-### Tractus-X Connector 0.11.1 → 0.13.0: renamed settings
+### Tractus-X Connector (EDC) 0.11.1 → 0.13.0: renamed settings
 
 ```mermaid
 flowchart LR
@@ -127,7 +129,7 @@ Why the new names are certain (proof from the new chart):
 | `charts/umbrella/values-prod.yaml` | 3 | 0 | 12 / 9 | dataconsumerOne, dataconsumerTwo, tx-data-provider |
 | `charts/umbrella/values-staging.yaml` | 3 | 0 | 12 / 9 | dataconsumerOne, dataconsumerTwo, tx-data-provider |
 | `charts/umbrella/values-tls.yaml` | 3 | 0 | 6 / 6 | dataconsumerOne, dataconsumerTwo, tx-data-provider |
-| `charts/umbrella/values.yaml` | 3 | 0 | 18 / 9 | dataconsumerOne, dataconsumerTwo, tx-data-provider |
+| `charts/umbrella/values.yaml` | 3 | 0 | 20 / 9 | dataconsumerOne, dataconsumerTwo, tx-data-provider |
 | `charts/values-test-data-exchange.yaml` | 2 | 0 | 6 / 4 | dataconsumerOne, tx-data-provider |
 
 <details>
@@ -201,86 +203,86 @@ The new version adds settings without a value for your setup. A `# TODO(Tractus-
 
 | Component | File | Your setting | Removed upstream key |
 |---|---|---|---|
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
-| Golden Record BPN Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-dev-ap6.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-prod.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-edcs-staging.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-prod.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.image.repository` | `postgres.image.repository` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.image.tag` | `postgres.image.tag` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-staging.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values-tls.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.postgres.fullnameOverride` | `postgres.fullnameOverride` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.postgres.auth.password` | `postgres.auth.password` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.centralidp.enabled` | `centralidp.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.datasource.host` | `bpdm-gate.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-gate.applicationConfig.bpdm.security.auth-server-url` | `bpdm-gate.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.datasource.host` | `bpdm-pool.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-pool.applicationConfig.bpdm.security.auth-server-url` | `bpdm-pool.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.postgres.enabled` | `bpdm-orchestrator.postgres.enabled` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.datasource.host` | `bpdm-orchestrator.applicationConfig.bpdm.datasource.host` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` | `bpdm-orchestrator.applicationConfig.bpdm.security.auth-server-url` |
+| Golden Record Business Partner Number (BPN) Service 7.1.0 | `charts/umbrella/values.yaml` | `bpdm.bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` | `bpdm-cleaning-service-dummy.applicationConfig.bpdm.client.orchestrator.provider.issuer-uri` |
 
 </details>
 

@@ -79,18 +79,6 @@ dependencies:
     condition: bpdm.enabled
     repository: https://eclipse-tractusx.github.io/charts/dev
     version: 7.1.0
-  - name: item-relationship-service
-    condition: item-relationship-service.enabled
-    repository: https://eclipse-tractusx.github.io/charts/dev
-    version: 9.1.0
-  - name: puris
-    condition: puris.enabled
-    repository: https://eclipse-tractusx.github.io/charts/dev
-    version: 7.2.0
-  - name: industry-core-hub
-    condition: industry-core-hub.enabled
-    repository: https://eclipse-tractusx.github.io/charts/dev
-    version: 0.5.0
     # TX Data Consumer 1
   - name: tx-data-provider
     alias: dataconsumerOne
@@ -118,6 +106,22 @@ dependencies:
     repository: https://eclipse-tractusx.github.io/charts/dev
     version: 0.6.0
     condition: bdrs-server-memory.enabled
+  - name: puris
+    repository: https://eclipse-tractusx.github.io/charts/dev
+    version: 7.2.0
+    condition: puris.enabled
+  - name: item-relationship-service
+    repository: https://eclipse-tractusx.github.io/charts/dev
+    version: 9.1.0
+    condition: item-relationship-service.enabled
+  - name: tractusx-identityhub
+    repository: https://eclipse-tractusx.github.io/charts/dev
+    version: v0.4.1
+    condition: tractusx-identityhub.enabled
+  - name: tractusx-issuerservice
+    repository: https://eclipse-tractusx.github.io/charts/dev
+    version: v0.4.1
+    condition: tractusx-issuerservice.enabled
   - name: identity-and-trust-bundle
     repository: file://../identity-and-trust-bundle
     version: 1.1.2

@@ -1,12 +1,9 @@
 {
   "status": "COMPLETE_WITH_BLOCKERS",
   "computed": "COMPLETE_WITH_BLOCKERS",
-  "agent_status": "COMPLETE_WITH_BLOCKERS",
+  "agent_status": null,
   "reasons": [
-    "All 40 planned changes (12 version/new-component changes, 28 values migrations) were applied; validation passed (helm lint, template, kubeconform for all values files and overlays); no unplanned changes; patch is present.",
-    "Open blocker U001: BPDM 7.x data prerequisites (headquarter relations, unique site names, script variants) need a person and a database backup.",
-    "Open high items: U002-U008 (80 BPDM settings removed upstream without a proven successor), U009 (tractusx-connector 0.13.0 needs new settings), U016 (known issues of skipped releases 25.12, 26.03, 26.06).",
-    "Security review: no critical/high findings; 3 medium (S001 participant.contextId unset, S002 STS/DIM client settings to verify and wallet stub in prod/staging, S003 plain-HTTP STS endpoints in default values).",
-    "10 blocker/high unresolved item(s)"
+    "83 blocker/high unresolved item(s)",
+    "2 critical/high security finding(s)"
   ]
 }

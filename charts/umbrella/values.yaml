@@ -1435,6 +1435,14 @@ pgadmin4:
           - path: /
             pathType: Prefix
 
+puris:
+  enabled: false
+item-relationship-service:
+  enabled: false
+tractusx-identityhub:
+  enabled: false
+tractusx-issuerservice:
+  enabled: false
 bdrs-server-memory:
   nameOverride: bdrs-server
   fullnameOverride: bdrs-server
@@ -1591,10 +1599,4 @@ jaeger:
 cert-manager:
   enabled: false
 external-secrets:
-  enabled: false
-item-relationship-service:
-  enabled: false
-puris:
-  enabled: false
-industry-core-hub:
   enabled: false
