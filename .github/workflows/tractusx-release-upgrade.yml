@@ -817,12 +817,22 @@ jobs:
         if: ${{ !env.ACT }}
         run: |
           set -euo pipefail
-          end=$((SECONDS + ARGO_WAIT_MINUTES * 60))
+          end=$((SECONDS + ARGO_WAIT_MINUTES * 60)); errs=0
           while true; do
             S=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{.status.sync.status} {.status.health.status}')
             echo "$(date +%T) $S"
             C=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}' 2>/dev/null | grep -i error || true)
-            [ -z "$C" ] || { echo "::error::Argo CD reports: $C"; exit 1; }
+            # an Argo CD error can be short (e.g. right after a cluster token change or cache reset): stop only if it stays ~1 minute
+            if [ -n "$C" ]; then
+              errs=$((errs + 1)); echo "::warning::Argo CD reports an error (check $errs of 4): $(echo "$C" | head -1 | cut -c1-300)"
+              if [ "$errs" -ge 4 ]; then
+                echo "::error::Argo CD still reports: $C"
+                echo "$C" | grep -q 'system:unauthenticated' && echo "::error::Argo CD cannot log in to cluster $DESTINATION - its cluster credentials (token) in Argo CD are missing or expired. Fix: renew the token for $DESTINATION in Argo CD (Settings -> Clusters), click Invalidate Cache, then re-run this job."
+                exit 1
+              fi
+              sleep 20; continue
+            fi
+            errs=0
             [ "$S" = "Synced Healthy" ] && break
             if [ $SECONDS -ge $end ]; then
               echo "::error::not Synced/Healthy after $ARGO_WAIT_MINUTES minutes. Resources that are not healthy:"
