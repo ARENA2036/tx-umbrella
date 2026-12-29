@@ -2,7 +2,7 @@
   "inputs": {
     "target_release": "26.09",
     "check_mode": "full-path",
-    "deploy_to": "staging",
+    "deploy_to": "prod",
     "deploy_namespace": "release26-09"
   }
 }
