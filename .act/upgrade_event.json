@@ -4,7 +4,6 @@
   "inputs": {
     "target_release": "26.09",
     "check_mode": "target-only",
-    "baseline_release": "auto",
     "deploy_to": "none",
     "deploy_namespace": ""
   }

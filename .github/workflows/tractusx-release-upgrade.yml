@@ -27,23 +27,19 @@ on:
         type: choice
         options: [target-only, full-path]
         default: target-only
-      baseline_release:
-        description: 'Current release of this repo (YY.MM) or "auto" (README badge)'
-        default: auto
-        required: true
       deploy_to:
-        description: 'After the result branch: deploy it through Argo CD to ARENA staging or prod (own namespace)'
+        description: 'Deployment cluster (through Argo CD, after the result branch)'
         type: choice
         options: [none, staging, prod]
         default: none
       deploy_namespace:
-        description: 'Namespace for that deploy (created if missing). Empty = release<YY>-<MM>, e.g. release26-09'
+        description: 'Deployment namespace (created if missing). Empty = from the release, e.g. 26.09 -> release26-09'
         required: false
   # Start from GitHub without the workflow being on the default branch: push your branch with a change to
   # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
   # Pushes that change only other files (charts, docs, other workflows) do not start it.
   push:
-    # branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
+    branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
     paths:
       - '.act/upgrade_event.json'
       - '.claude/agents/**'
@@ -167,7 +163,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           IN_RELEASE: ${{ inputs.target_release }}
           IN_MODE: ${{ inputs.check_mode }}
-          IN_BASE: ${{ inputs.baseline_release }}
           IN_DEPLOY: ${{ inputs.deploy_to }}
           IN_NS: ${{ inputs.deploy_namespace }}
         run: |
@@ -175,12 +170,13 @@ jobs:
             F=.act/upgrade_event.json
             jq -e . "$F" >/dev/null || { echo "::error::$F missing or not valid JSON"; exit 1; }
             IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
-            IN_BASE=$(jq -r '.inputs.baseline_release // empty' "$F")
             IN_DEPLOY=$(jq -r '.inputs.deploy_to // empty' "$F"); IN_NS=$(jq -r '.inputs.deploy_namespace // empty' "$F")
           fi
           # new release components with a Helm chart are always added, switched off (enabled: false)
           IN_NEW=true
-          IN_MODE=${IN_MODE:-target-only}; IN_BASE=${IN_BASE:-auto}; IN_DEPLOY=${IN_DEPLOY:-none}
+          # the current release of this repo is always read from the README badge (auto)
+          IN_BASE=auto
+          IN_MODE=${IN_MODE:-target-only}; IN_DEPLOY=${IN_DEPLOY:-none}
           [[ "$IN_DEPLOY" =~ ^(none|staging|prod)$ ]] || { echo "::error::DEPLOY_TO must be none, staging or prod"; exit 1; }
           [ -z "$IN_NS" ] || [[ "$IN_NS" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || { echo "::error::deploy namespace '$IN_NS' is not a valid Kubernetes name (lowercase letters, digits, '-')"; exit 1; }
           [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || { echo "::error::CHECK_MODE must be target-only or full-path"; exit 1; }
@@ -619,7 +615,7 @@ jobs:
 
   # ===================================================================== 7. optional: deploy the result branch through Argo CD (no agent)
   deploy:
-    name: "Deploy · ${{ needs.prepare.outputs.deploy_to }} · ${{ needs.prepare.outputs.deploy_namespace }}"
+    name: "Deploy · Argo CD (optional)"
     needs: [prepare, final, publish]
     if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none' }}
     runs-on: ubuntu-latest
