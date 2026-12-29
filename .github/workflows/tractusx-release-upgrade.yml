@@ -547,7 +547,7 @@ jobs:
 
   # ===================================================================== 6. result branch (GitHub only, no agent)
   publish:
-    name: "Result branch · no PR, no merge"
+    name: "Create branch · no PR, no merge"
     needs: [prepare, final]
     if: ${{ needs.final.result == 'success' }}
     runs-on: ubuntu-latest
@@ -615,7 +615,7 @@ jobs:
 
   # ===================================================================== 7. optional: deploy the result branch through Argo CD (no agent)
   deploy:
-    name: "Deploy · Argo CD (optional)"
+    name: "Deploy and Test"
     needs: [prepare, final, publish]
     if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none' }}
     runs-on: ubuntu-latest
