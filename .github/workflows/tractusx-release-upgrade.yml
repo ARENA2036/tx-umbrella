@@ -633,37 +633,17 @@ jobs:
       - name: Skip under act (local runs do not deploy)
         if: ${{ env.ACT }}
         run: echo "local run - nothing is deployed"
-      - name: Settings (deployment configuration in this workflow)
+      - name: Settings (automatic deployment configuration)
         if: ${{ !env.ACT }}
-        env:
-          V_ARGO_PROJECT: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_PROJECT' || 'REPLACE_STAGING_PROJECT' }}
-          V_ARGO_DESTINATION: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_CLUSTER' || 'REPLACE_STAGING_CLUSTER' }}
-          V_HELM_RELEASE_NAME: federated
-          V_VALUES_FILE: values-${{ needs.prepare.outputs.deploy_to }}.yaml
-          V_VAULT_KUBECONFIG_PATH: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_VAULT_PATH' || 'REPLACE_STAGING_VAULT_PATH' }}
-          V_VAULT_ARGOCD_KUBECONFIG_PATH: REPLACE_ARGOCD_VAULT_PATH
-          V_REGISTRY_SERVER: REPLACE_HARBOR_HOSTNAME
-          V_PULL_SECRET_NAME: harbor-creds
         run: |
           set -euo pipefail
-          fail() { echo "::error::$*"; exit 1; }
-          missing=""
-          for n in ARGO_PROJECT ARGO_DESTINATION VAULT_KUBECONFIG_PATH VAULT_ARGOCD_KUBECONFIG_PATH REGISTRY_SERVER; do
-            v="V_$n"; value="${!v:-}"; [[ -n "$value" && "$value" != REPLACE_* ]] || missing="$missing $n"
-          done
-          [ -z "$missing" ] || fail "replace the deployment configuration placeholders in this workflow for $TARGET:$missing"
-          RELNAME="${V_HELM_RELEASE_NAME:-federated}"
-          for x in "$NAMESPACE" "$RELNAME" "$V_ARGO_PROJECT" "$V_ARGO_DESTINATION"; do
-            [[ "$x" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || fail "'$x' is not a valid name (lowercase letters, digits, '-')"
-          done
-          case "$TARGET" in staging) PRUNE=true ;; *) PRUNE=false ;; esac   # prod: Argo CD never deletes resources on its own
+          case "$TARGET" in staging) PRUNE=true ;; prod) PRUNE=false ;; *) echo "::error::Invalid deployment target"; exit 1 ;; esac
+          case "$NAMESPACE" in argocd|kube-system|kube-public|kube-node-lease|default) echo "::error::Refusing to deploy into a protected namespace"; exit 1 ;; esac
           {
-            echo "ARGO_PROJECT=$V_ARGO_PROJECT"; echo "DESTINATION=$V_ARGO_DESTINATION"; echo "RELNAME=$RELNAME"; echo "PRUNE=$PRUNE"
-            echo "APP=tx-umbrella-$NAMESPACE"; echo "VALUES=${V_VALUES_FILE:-values-$TARGET.yaml}"
-            echo "VAULT_PATH=$V_VAULT_KUBECONFIG_PATH"; echo "VAULT_ARGOCD_PATH=$V_VAULT_ARGOCD_KUBECONFIG_PATH"
-            echo "REGISTRY_SERVER=$V_REGISTRY_SERVER"; echo "PULL_SECRET_NAME=${V_PULL_SECRET_NAME:-harbor-creds}"
+            echo "PRUNE=$PRUNE"
+            echo "VALUES=values-$TARGET.yaml"
+            echo "PULL_SECRET_NAME=harbor-creds"
           } >> "$GITHUB_ENV"
-          echo "deploy $RESULT_BRANCH -> $V_ARGO_DESTINATION/$NAMESPACE · Argo CD app tx-umbrella-$NAMESPACE · project $V_ARGO_PROJECT · release $RELNAME"
       - name: Check out the result branch
         if: ${{ !env.ACT }}
         uses: actions/checkout@v4
@@ -680,20 +660,270 @@ jobs:
           curl -fsSLO "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && sudo install -m755 kubectl /usr/local/bin/
           command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 && sudo install -m755 /tmp/yq /usr/local/bin/yq; }
           curl -fsSL https://releases.hashicorp.com/vault/1.21.2/vault_1.21.2_linux_amd64.zip -o /tmp/vault.zip && unzip -q -o /tmp/vault.zip -d /tmp && sudo install -m755 /tmp/vault /usr/local/bin/
-      - name: Connect to the target cluster and the central Argo CD (Vault)
+      - name: Discover kubeconfigs from Vault and connect to Argo CD
         if: ${{ !env.ACT }}
         env:
-          VAULT_ADDR: ${{ needs.prepare.outputs.deploy_to == 'prod' && (secrets.VAULT_ADDR_PROD || secrets.VAULT_ADDR_STAGING || secrets.VAULT_ADDR) || (secrets.VAULT_ADDR_STAGING || secrets.VAULT_ADDR) }}
-          VAULT_TOKEN: ${{ needs.prepare.outputs.deploy_to == 'prod' && (secrets.VAULT_TOKEN_PROD || secrets.VAULT_TOKEN_STAGING || secrets.VAULT_TOKEN) || (secrets.VAULT_TOKEN_STAGING || secrets.VAULT_TOKEN) }}
+          VAULT_ADDR_STAGING: ${{ secrets.VAULT_ADDR_STAGING }}
+          VAULT_TOKEN_STAGING: ${{ secrets.VAULT_TOKEN_STAGING }}
+          VAULT_ADDR_PROD: ${{ secrets.VAULT_ADDR_PROD }}
+          VAULT_TOKEN_PROD: ${{ secrets.VAULT_TOKEN_PROD }}
         run: |
           set -euo pipefail
           umask 077
-          [ -n "$VAULT_ADDR" ] && [ -n "$VAULT_TOKEN" ] || { echo "::error::Vault address/token secrets missing (VAULT_ADDR_STAGING, VAULT_TOKEN_STAGING / VAULT_TOKEN_PROD)"; exit 1; }
-          vault kv get -field=config "$VAULT_PATH" > "$RUNNER_TEMP/target.kubeconfig"
-          vault kv get -field=config "$VAULT_ARGOCD_PATH" > "$RUNNER_TEMP/argocd.kubeconfig"
-          { echo "KT=$RUNNER_TEMP/target.kubeconfig"; echo "KA=$RUNNER_TEMP/argocd.kubeconfig"; } >> "$GITHUB_ENV"
-          kubectl --kubeconfig "$RUNNER_TEMP/target.kubeconfig" cluster-info | head -1
-          kubectl --kubeconfig "$RUNNER_TEMP/argocd.kubeconfig" get ns argocd >/dev/null && echo "central Argo CD reachable"
+          python3 - <<'PY_DISCOVERY'
+          import base64
+          import fnmatch
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          namespace = os.environ["NAMESPACE"]
+          repo = os.environ["PROJECT_URL"] + ".git"
+          chart = os.environ["CHART_PATH"]
+          temp = Path(os.environ["RUNNER_TEMP"])
+
+          def fail(message):
+              raise SystemExit("::error::" + message)
+
+          def run(args, env=None, optional=False):
+              result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+              if result.returncode:
+                  if optional:
+                      return None
+                  fail("Read-only discovery command failed: " + args[0] + " " + args[1] +
+                       ". Check existing Vault/Kubernetes permissions and connectivity.")
+              return result.stdout
+
+          # Use matching address/token pairs; never use staging credentials as a
+          # fallback for the production target or mix tokens between Vault servers.
+          clean_env = {k:v for k,v in os.environ.items()
+                       if not k.startswith(("VAULT_ADDR", "VAULT_TOKEN"))}
+
+          def vault_env(kind):
+              addr = os.environ.get("VAULT_ADDR_" + kind.upper(), "")
+              token = os.environ.get("VAULT_TOKEN_" + kind.upper(), "")
+              if not addr or not token:
+                  fail("Missing existing GitHub Vault address/token pair for " + kind)
+              return dict(clean_env, VAULT_ADDR=addr, VAULT_TOKEN=token)
+
+          def words(path):
+              return set(re.findall(r"[a-z0-9]+", path.lower()))
+
+          def kube_path(path):
+              w = words(path)
+              return ("kubeconfig" in w or {"kube", "config"} <= w or
+                      ("config" in w and bool(w & {"k8s", "kubernetes"})))
+
+          def central_path(path):
+              w = words(path)
+              return kube_path(path) and ("argocd" in w or {"argo", "cd"} <= w)
+
+          def target_path(path, kind):
+              w = words(path)
+              stages = {"staging", "stage"}
+              prods = {"production", "prod"}
+              desired, opposite = (stages, prods) if kind == "staging" else (prods, stages)
+              return kube_path(path) and not central_path(path) and bool(w & desired) and not bool(w & opposite)
+
+          def discover(kind):
+              # List metadata only. Read a payload only after identifying a unique
+              # explicitly named kubeconfig. Never dump secret contents to the log.
+              env = vault_env(kind)
+              mounts = json.loads(run(["vault", "secrets", "list", "-format=json"], env))
+              found, visits = [], 0
+              queue = [(m.rstrip("/"), "", 0) for m, info in sorted(mounts.items())
+                       if info.get("type") == "kv"]
+              while queue:
+                  mount, path, depth = queue.pop(0)
+                  visits += 1
+                  if visits > 200 or depth > 7:
+                      fail("Vault discovery limit reached. Kubeconfig metadata must be identifiable without a broad scan.")
+                  raw = run(["vault", "kv", "list", "-format=json", "-mount=" + mount, path or "/"], env, optional=True)
+                  if raw is None:
+                      continue
+                  keys = json.loads(raw)
+                  if not isinstance(keys, list):
+                      fail("Unexpected Vault KV list response.")
+                  for key in keys:
+                      if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/?", key) or key.rstrip("/") in {".", ".."}:
+                          continue
+                      entry = path + key
+                      if key.endswith("/"):
+                          queue.append((mount, entry, depth + 1))
+                      else:
+                          found.append((mount, entry))
+              return env, found
+
+          def choose(items, predicate, role, required=True):
+              matches = sorted(set((m,p) for m,p in items if predicate(m + "/" + p)))
+              if len(matches) > 1:
+                  fail("Multiple Vault kubeconfig paths match " + role + "; refusing to guess.")
+              if not matches and required:
+                  fail("No uniquely named Vault kubeconfig found for " + role +
+                       ". The token must permit listing the relevant KV metadata.")
+              return matches[0] if matches else None
+
+          def fetch(env, pair, dest):
+              mount, key = pair
+              data = run(["vault", "kv", "get", "-mount=" + mount, "-field=config", key], env)
+              if not data.strip():
+                  fail("The selected kubeconfig has no config field.")
+              dest.write_text(data)
+              dest.chmod(0o600)
+
+          def kube(path, *args):
+              return run(["kubectl", "--kubeconfig", str(path), "--request-timeout=20s", *args], clean_env)
+
+          def api_server(path):
+              cfg = json.loads(kube(path, "config", "view", "--minify", "-o", "json"))
+              server = cfg.get("clusters", [{}])[0].get("cluster", {}).get("server", "")
+              if not server.startswith("https://"):
+                  fail("The selected kubeconfig does not specify an HTTPS Kubernetes API.")
+              return server.rstrip("/")
+
+          def cluster_uid(path):
+              return kube(path, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").strip()
+
+          env, items = discover(target)
+          kt, ka = temp / "target.kubeconfig", temp / "argocd.kubeconfig"
+          fetch(env, choose(items, lambda p: target_path(p, target), target), kt)
+          central = choose(items, central_path, "central Argo CD", required=False)
+          if central:
+              fetch(env, central, ka)
+          elif target == "prod":
+              # The central Argo CD is hosted on production; verify its API below.
+              ka.write_text(kt.read_text())
+              ka.chmod(0o600)
+          else:
+              prod_env, prod_items = discover("prod")
+              pair = choose(prod_items, central_path, "central Argo CD", required=False)
+              if not pair:
+                  pair = choose(prod_items, lambda p: target_path(p, "prod"), "production/central Argo CD")
+              fetch(prod_env, pair, ka)
+
+          server = api_server(kt)
+          api_server(ka)
+          uid, central_uid = cluster_uid(kt), cluster_uid(ka)
+          if not uid or not central_uid:
+              fail("Could not verify the Kubernetes cluster identity.")
+          if target == "staging" and uid == central_uid:
+              fail("Staging resolves to the production Argo CD cluster; refusing to deploy.")
+          kube(ka, "get", "namespace", "argocd", "-o", "name")
+
+          # Match Argo CD's registered cluster by the verified API server. Query
+          # only name/server/project/namespace metadata, never its credential config.
+          fmt = r'{range .items[*]}{.data.name}{"\t"}{.data.server}{"\t"}{.data.project}{"\t"}{.data.namespaces}{"\n"}{end}'
+          rows = kube(ka, "-n", "argocd", "get", "secrets", "-l",
+                      "argocd.argoproj.io/secret-type=cluster", "-o", "jsonpath=" + fmt)
+          def decode(value):
+              return base64.b64decode(value).decode() if value else ""
+          registrations = []
+          for line in rows.splitlines():
+              fields = line.split("\t")
+              if len(fields) != 4:
+                  fail("Unexpected Argo CD cluster metadata.")
+              name, url, project, namespaces = map(decode, fields)
+              if url.rstrip("/") == server or (uid == central_uid and url.rstrip("/") == "https://kubernetes.default.svc"):
+                  registrations.append((name, url.rstrip("/"), project, namespaces))
+          if not registrations and uid == central_uid and target == "prod":
+              registrations = [("in-cluster", "https://kubernetes.default.svc", "", "")]
+          if len(registrations) != 1:
+              fail("The target kubeconfig does not match exactly one registered Argo CD cluster.")
+          destination, argo_server, scoped_project, scoped_namespaces = registrations[0]
+          if scoped_namespaces and namespace not in [n.strip() for n in scoped_namespaces.split(",")]:
+              fail("The registered cluster does not allow the requested namespace.")
+
+          apps = json.loads(kube(ka, "-n", "argocd", "get", "applications", "-o", "json"))["items"]
+          projects = json.loads(kube(ka, "-n", "argocd", "get", "appprojects", "-o", "json"))["items"]
+
+          def glob(value, pattern):
+              return fnmatch.fnmatchcase(value, pattern)
+
+          def pattern_match(values, pattern):
+              return bool(pattern) and any(glob(value, pattern) for value in values)
+
+          def repo_name(value):
+              return str(value).rstrip("/").removesuffix(".git")
+
+          def project_allows(project):
+              spec = project.get("spec", {})
+              name = project["metadata"]["name"]
+              if scoped_project and scoped_project != name:
+                  return False
+              urls = spec.get("sourceRepos") or []
+              variants = [repo, repo_name(repo)]
+              if not any(pattern_match(variants, u) for u in urls if not u.startswith("!")):
+                  return False
+              if any(pattern_match(variants, u[1:]) for u in urls if u.startswith("!")):
+                  return False
+              positive, denied = False, False
+              for d in spec.get("destinations", []):
+                  fields = [(d.get("name", ""), [destination]),
+                            (d.get("server", ""), [server, argo_server]),
+                            (d.get("namespace", ""), [namespace])]
+                  cluster = any(pattern_match(values, rule.lstrip("!")) for rule, values in fields[:2])
+                  ns = pattern_match(fields[2][1], fields[2][0].lstrip("!"))
+                  if cluster and ns:
+                      if any(rule.startswith("!") for rule, _ in fields):
+                          denied = True
+                      else:
+                          positive = True
+                  # Treat negated selectors conservatively rather than granting access.
+                  elif any(rule.startswith("!") for rule, _ in fields):
+                      denied = True
+              return positive and not denied
+
+          def same_destination(app):
+              d = app.get("spec", {}).get("destination", {})
+              return d.get("namespace") == namespace and (
+                  d.get("name") == destination or (d.get("server") or "").rstrip("/") in {server, argo_server})
+
+          def same_source(app):
+              spec = app.get("spec", {})
+              src = spec.get("source") or {}
+              return not spec.get("sources") and repo_name(src.get("repoURL", "")) == repo_name(repo) and src.get("path") == chart
+
+          # Preserve existing release names for an upgrade. Only adopt applications
+          # belonging to this release workflow, never the independent deploy workflow.
+          legacy = "tx-umbrella-" + namespace
+          new_name = "tx-umbrella-" + target + "-" + namespace
+          if len(new_name) > 253:
+              fail("Generated Argo CD application name is too long.")
+          matching = [a for a in apps if same_destination(a) and same_source(a)
+                      and a["metadata"]["name"] in {legacy, new_name}
+                      and a["metadata"].get("labels", {}).get("tractusx.arena2036.de/release")]
+          if len(matching) > 1:
+              fail("More than one existing release application matches this namespace.")
+          allowed = [p for p in projects if project_allows(p)]
+          if matching:
+              existing = matching[0]
+              app = existing["metadata"]["name"]
+              project_name = existing["spec"]["project"]
+              if not any(p["metadata"]["name"] == project_name for p in allowed):
+                  fail("The existing Argo CD project does not allow this repository and destination.")
+              relname = (existing["spec"]["source"].get("helm") or {}).get("releaseName") or app
+              mode = "upgrade"
+          else:
+              if any(same_destination(a) for a in apps):
+                  fail("The requested namespace already belongs to another Argo CD application.")
+              if any(a["metadata"]["name"] == new_name for a in apps):
+                  fail("The new release application name is already in use.")
+              if len(allowed) != 1:
+                  fail("Expected exactly one Argo CD project that permits this repository, cluster and namespace; found " + str(len(allowed)) + ".")
+              app, project_name, relname, mode = new_name, allowed[0]["metadata"]["name"], "federated", "install"
+          for name in (destination, project_name, app, relname):
+              if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", name):
+                  fail("Discovered an invalid Argo CD or Helm name.")
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              for key, value in {"KT":str(kt), "KA":str(ka), "DESTINATION":destination,
+                                 "ARGO_PROJECT":project_name, "APP":app, "RELNAME":relname,
+                                 "DEPLOY_MODE":mode}.items():
+                  out.write(f"{key}={value}\n")
+          print(f"Verified {target}: {mode} application {app}; project {project_name}; cluster {destination}; namespace {namespace}")
+          PY_DISCOVERY
       - name: Check the charts (lint + render with the values file)
         if: ${{ !env.ACT }}
         run: |
@@ -719,34 +949,24 @@ jobs:
           fail() { echo "::error::$*"; exit 1; }
           # 1) the namespace is free, or belongs to this release's own Argo CD app (a re-run of the same release updates it)
           if kubectl --kubeconfig "$KA" -n argocd get application "$APP" >/dev/null 2>&1; then
+            [ "$DEPLOY_MODE" = upgrade ] || fail "An application appeared after discovery; refusing to overwrite it"
             echo "Argo CD app $APP exists - this run updates it"
+          elif [ "$DEPLOY_MODE" = upgrade ]; then
+            fail "The application selected for upgrade is no longer accessible"
           elif kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" >/dev/null 2>&1; then
             used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
             [ "$used" -eq 0 ] || fail "namespace '$NAMESPACE' already has $used workloads from something else - choose another deploy_namespace"
           fi
-          # 2) the Argo CD project must allow destination + namespace (cluster name or server address, globs allowed)
-          SERVER=$(kubectl --kubeconfig "$KT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-          kubectl --kubeconfig "$KA" -n argocd get appproject "$ARGO_PROJECT" -o json > /tmp/project.json 2>/dev/null \
-            || fail "Argo CD project '$ARGO_PROJECT' does not exist"
-          ok=no
-          while IFS='|' read -r dn ds dns; do
-            { [ -n "$dn" ] && [[ "$DESTINATION" == $dn ]]; } || { [ -n "$ds" ] && [[ "$SERVER" == $ds ]]; } || continue
-            [[ "$NAMESPACE" == $dns ]] && { ok=yes; break; }
-          done < <(jq -r '.spec.destinations[]? | [(.name // ""), (.server // ""), (.namespace // "")] | join("|")' /tmp/project.json)
-          if [ "$ok" != yes ]; then
-            echo "Destinations of project $ARGO_PROJECT:"
-            jq -r '.spec.destinations[]? | "  cluster=\(.name // "-")  server=\(.server // "-")  namespace=\(.namespace // "-")"' /tmp/project.json
-            fail "Argo CD project '$ARGO_PROJECT' may not deploy to $DESTINATION/$NAMESPACE - add the namespace (e.g. release*) to the project's destinations"
-          fi
+          # 2) repository, project and destination were verified in the discovery step.
           # 3) the addresses must not be used by an Ingress in another namespace (two installs on one host would clash -
           #    on prod that could take traffic away from the running prod)
           kubectl --kubeconfig "$KT" get ingress -A -o json \
             | jq -r --arg ns "$NAMESPACE" '.items[] | select(.metadata.namespace != $ns) | .metadata.namespace as $n | .spec.rules[]? | select(.host) | "\(.host) \($n)"' \
             | sort -u > /tmp/hosts-in-use.txt
-          clash=$(awk 'NR==FNR{h[$1]; next} ($1 in h)' /tmp/hosts.txt /tmp/hosts-in-use.txt || true)
+          clash=$(awk 'FILENAME==ARGV[1]{h[$1]; next} ($1 in h)' /tmp/hosts.txt /tmp/hosts-in-use.txt || true)
           if [ -n "$clash" ]; then
             echo "addresses from $VALUES that another namespace already uses (host, namespace):"; echo "$clash" | sed 's/^/  /'
-            fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a values file with other hosts (V_VALUES_FILE in this workflow) or remove the other install first"
+            fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a separate values file with non-conflicting hosts or select the intended release namespace"
           fi
           echo "safety checks passed: namespace free or own app, project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE, $(wc -l < /tmp/hosts.txt) addresses free"
       - name: Namespace and image pull secret
@@ -756,14 +976,33 @@ jobs:
           HBR_PASSWORD: ${{ secrets.HBR_PASSWORD }}
         run: |
           set -euo pipefail
+          # Reuse an existing registry secret; create one only if the
+          # rendered charts need it and Harbor is uniquely identifiable.
+          existing=$(kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" --ignore-not-found -o name)
+          secret_type=""
+          if [ -n "$existing" ]; then
+            secret_type=$(kubectl --kubeconfig "$KT" -n "$NAMESPACE" get secret "$PULL_SECRET_NAME" --ignore-not-found -o jsonpath='{.type}')
+          fi
+          create=false
+          if grep -Fq "$PULL_SECRET_NAME" /tmp/rendered.yaml; then
+            if [ -n "$secret_type" ]; then
+              [ "$secret_type" = kubernetes.io/dockerconfigjson ] || { echo "::error::Existing pull secret has an unexpected type"; exit 1; }
+              echo "Using existing $PULL_SECRET_NAME"
+            else
+              [ -n "${HBR_USERNAME:-}" ] && [ -n "${HBR_PASSWORD:-}" ] || { echo "::error::Existing Harbor credentials are unavailable"; exit 1; }
+              # Only infer a registry from actual rendered container image references.
+              mapfile -t registries < <(yq -r '.. | select(tag == "!!map") | select(has("image")) | .image | select(tag == "!!str")' /tmp/rendered.yaml \
+                | awk -F/ 'NF>1 && $1 ~ /^([a-z0-9-]+\.)*harbor([.-][a-z0-9-]+)+(:[0-9]+)?$/ {print $1}' | sort -u)
+              [ "${#registries[@]}" -eq 1 ] || { echo "::error::Cannot identify a unique Harbor registry from rendered images. No credentials were sent."; exit 1; }
+              REGISTRY_SERVER="${registries[0]}"
+              grep -Fq "$REGISTRY_SERVER" "$CHART_PATH/$VALUES" || { echo "::error::Harbor registry is not explicitly present in the environment values file"; exit 1; }
+              create=true
+            fi
+          fi
           kubectl --kubeconfig "$KT" create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl --kubeconfig "$KT" apply -f -
-          if [ -n "${HBR_USERNAME:-}" ] && [ -n "${HBR_PASSWORD:-}" ]; then
-            kubectl --kubeconfig "$KT" create secret docker-registry "$PULL_SECRET_NAME" --docker-server="$REGISTRY_SERVER" \
-              --docker-username="$HBR_USERNAME" --docker-password="$HBR_PASSWORD" -n "$NAMESPACE" --dry-run=client -o yaml \
-              | kubectl --kubeconfig "$KT" apply -f -
-            echo "pull secret $PULL_SECRET_NAME created/updated in $NAMESPACE"
-          elif grep -q "$PULL_SECRET_NAME" "$CHART_PATH/$VALUES"; then
-            echo "::warning::$VALUES uses '$PULL_SECRET_NAME' but the secrets HBR_USERNAME / HBR_PASSWORD are missing - private images will not pull"
+          if [ "$create" = true ]; then
+            kubectl --kubeconfig "$KT" create secret docker-registry "$PULL_SECRET_NAME" --docker-server="$REGISTRY_SERVER"               --docker-username="$HBR_USERNAME" --docker-password="$HBR_PASSWORD" -n "$NAMESPACE" --dry-run=client -o yaml               | kubectl --kubeconfig "$KT" apply -f -
+            echo "pull secret $PULL_SECRET_NAME created in $NAMESPACE"
           fi
       - name: Apply the Argo CD Application
         if: ${{ !env.ACT }}
@@ -810,6 +1049,7 @@ jobs:
             [ -n "$k" ] && K="$k" V="$v" yq -i '.spec.source.helm.parameters += [{"name": strenv(K), "value": strenv(V), "forceString": true}]' "$A"
           done < /tmp/ns-params.txt
           echo "Argo CD Application:"; cat "$A"
+          kubectl --kubeconfig "$KA" apply --dry-run=server -f "$A" >/dev/null
           kubectl --kubeconfig "$KA" apply -f "$A"
           kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
       - name: Wait until Argo CD reports Synced and Healthy
@@ -863,3 +1103,6 @@ jobs:
             echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
             echo; echo "Remove it: delete the Argo CD app \`${APP:-?}\` (its finalizer removes the resources), then the namespace \`$NAMESPACE\`."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up temporary kubeconfigs
+        if: ${{ always() && !env.ACT }}
+        run: rm -f "$RUNNER_TEMP/target.kubeconfig" "$RUNNER_TEMP/argocd.kubeconfig"

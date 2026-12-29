@@ -1,10 +1,8 @@
 {
-  "ref": "refs/heads/chore/tractusx-release-upgrade-automation",
-  "run": 1,
   "inputs": {
     "target_release": "26.09",
-    "check_mode": "target-only",
-    "deploy_to": "none",
-    "deploy_namespace": ""
+    "check_mode": "full-path",
+    "deploy_to": "staging",
+    "deploy_namespace": "release26-09"
   }
 }
