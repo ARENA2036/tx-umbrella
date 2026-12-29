@@ -728,23 +728,64 @@ jobs:
               desired, opposite = (stages, prods) if kind == "staging" else (prods, stages)
               return kube_path(path) and not central_path(path) and bool(w & desired) and not bool(w & opposite)
 
+          def vault_metadata(args, env):
+              # Report only a fixed error category. Do not log Vault URLs,
+              # tokens, response bodies or secret path names.
+              try:
+                  result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+              except subprocess.TimeoutExpired:
+                  return None, "timeout"
+              if result.returncode == 0:
+                  try:
+                      return json.loads(result.stdout), None
+                  except ValueError:
+                      return None, "unexpected JSON"
+              msg = (result.stderr + " " + result.stdout).lower()
+              if "permission denied" in msg or re.search(r"code:\s*403", msg):
+                  reason = "permission denied (403)"
+              elif re.search(r"code:\s*401", msg) or "invalid token" in msg:
+                  reason = "authentication failed"
+              elif "x509" in msg or "tls" in msg or "certificate" in msg:
+                  reason = "TLS verification failed"
+              elif any(v in msg for v in ("connection refused", "no such host", "i/o timeout", "context deadline exceeded", "network is unreachable")):
+                  reason = "network/connectivity failure"
+              elif re.search(r"code:\s*404", msg) or "no value found" in msg or "no secret exists" in msg or "no controller" in msg:
+                  reason = "not found (404)"
+              else:
+                  reason = "Vault command failed"
+              return None, reason
+
           def discover(kind):
-              # List metadata only. Read a payload only after identifying a unique
-              # explicitly named kubeconfig. Never dump secret contents to the log.
+              # Enumerate only KV metadata. If the token cannot list all
+              # secret engines, try conventional environment-scoped mounts
+              # directly using the same address/token pair.
               env = vault_env(kind)
-              mounts = json.loads(run(["vault", "secrets", "list", "-format=json"], env))
-              found, visits = [], 0
-              queue = [(m.rstrip("/"), "", 0) for m, info in sorted(mounts.items())
-                       if info.get("type") == "kv"]
+              mounts, reason = vault_metadata(["vault", "secrets", "list", "-format=json"], env)
+              if mounts is None:
+                  if reason in {"TLS verification failed", "network/connectivity failure", "timeout", "authentication failed"}:
+                      fail("Vault " + kind + " connection check: " + reason + ". Check the existing address/token and runner access.")
+                  candidates = (["staging", "stage"] if kind == "staging" else ["prod", "production"]) + ["secret", "kv"]
+                  print("::warning::Vault " + kind + " cannot enumerate secret engines (" + reason + "). Trying direct KV metadata listing on conventional mounts; no administrative access required.")
+              else:
+                  if not isinstance(mounts, dict):
+                      fail("Unexpected Vault secret-engine list response.")
+                  candidates = [m.rstrip("/") for m, info in sorted(mounts.items())
+                                if isinstance(info, dict) and info.get("type") == "kv"]
+              found, visits, readable = [], 0, 0
+              failures = set()
+              queue = [(m, "", 0) for m in candidates]
               while queue:
                   mount, path, depth = queue.pop(0)
                   visits += 1
                   if visits > 200 or depth > 7:
                       fail("Vault discovery limit reached. Kubeconfig metadata must be identifiable without a broad scan.")
-                  raw = run(["vault", "kv", "list", "-format=json", "-mount=" + mount, path or "/"], env, optional=True)
-                  if raw is None:
+                  keys, reason = vault_metadata(["vault", "kv", "list", "-format=json", "-mount=" + mount, path or "/"], env)
+                  if keys is None:
+                      failures.add(reason)
+                      if reason in {"TLS verification failed", "network/connectivity failure", "timeout", "authentication failed"}:
+                          fail("Vault " + kind + " KV metadata listing: " + reason + ".")
                       continue
-                  keys = json.loads(raw)
+                  readable += 1
                   if not isinstance(keys, list):
                       fail("Unexpected Vault KV list response.")
                   for key in keys:
@@ -755,6 +796,9 @@ jobs:
                           queue.append((mount, entry, depth + 1))
                       else:
                           found.append((mount, entry))
+              if not readable:
+                  detail = ", ".join(sorted(failures)) or "no KV mounts discovered"
+                  fail("Vault " + kind + " could not list any relevant KV metadata (" + detail + "). Need list access on the existing kubeconfig KV metadata paths, or their exact non-secret path names. No cluster was contacted.")
               return env, found
 
           def choose(items, predicate, role, required=True):
