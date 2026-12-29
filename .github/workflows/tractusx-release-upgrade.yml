@@ -39,7 +39,7 @@ on:
   # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
   # Pushes that change only other files (charts, docs, other workflows) do not start it.
   push:
-    branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
+    # branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
     paths:
       - '.act/upgrade_event.json'
       - '.claude/agents/**'
