@@ -1,4 +1,4 @@
-name: Tractus-X release upgrade (Claude agents)
+name: Tractus-X release upgrade automation (Claude agents)
 run-name: >-
   ${{ inputs.target_release && format('Tractus-X upgrade to {0} · {1}', inputs.target_release, github.ref_name)
   || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
@@ -7,7 +7,9 @@ run-name: >-
 #   Release Planner (read release notes, plan; summary + status) · Chart Updater (change, validate, repair)
 #   Security Reviewer (risks, read-only)
 # Claude Code is called directly (works on push, workflow_dispatch and act). Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
-# Runs only from an authorized branch. The agents commit and push nothing; nothing is ever deployed, merged or opened as PR.
+# Runs only from an authorized branch. The agents commit and push nothing, deploy nothing; nothing is merged or opened as PR.
+# Optional last job (form field deploy_to = staging | prod): deploys the pushed result branch through the central Argo CD into
+# its own namespace (default release<YY>-<MM>, e.g. release26-09) on ARENA staging or prod - no agent in it.
 # Results: GitHub -> artifact `tractusx-upgrade-<release>` AND the branch upgrade/tractusx-<release> (new, or a new commit on top), pushed by
 #          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
 #          never writes to them: no push, no merge, no pull request.
@@ -25,19 +27,23 @@ on:
         type: choice
         options: [target-only, full-path]
         default: target-only
-      add_new_components:
-        description: 'Add every release component with a Helm chart that you do not use yet, switched off (enabled: false)'
-        type: boolean
-        default: true
       baseline_release:
         description: 'Current release of this repo (YY.MM) or "auto" (README badge)'
         default: auto
         required: true
+      deploy_to:
+        description: 'After the result branch: deploy it through Argo CD to ARENA staging or prod (own namespace)'
+        type: choice
+        options: [none, staging, prod]
+        default: none
+      deploy_namespace:
+        description: 'Namespace for that deploy (created if missing). Empty = release<YY>-<MM>, e.g. release26-09'
+        required: false
   # Start from GitHub without the workflow being on the default branch: push your branch with a change to
   # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
   # Pushes that change only other files (charts, docs, other workflows) do not start it.
   push:
-    # branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
+    branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
     paths:
       - '.act/upgrade_event.json'
       - '.claude/agents/**'
@@ -109,6 +115,8 @@ jobs:
       add_new_components: ${{ steps.req.outputs.add_new_components }}
       baseline_release: ${{ steps.req.outputs.baseline_release }}
       umbrella: ${{ steps.u.outputs.umbrella }}
+      deploy_to: ${{ steps.req.outputs.deploy_to }}
+      deploy_namespace: ${{ steps.r.outputs.deploy_namespace }}
     steps:
       - name: Guard — authorized source branch (read only; results never go back to it)
         env:
@@ -159,25 +167,31 @@ jobs:
           EVENT: ${{ github.event_name }}
           IN_RELEASE: ${{ inputs.target_release }}
           IN_MODE: ${{ inputs.check_mode }}
-          IN_NEW: ${{ inputs.add_new_components }}
           IN_BASE: ${{ inputs.baseline_release }}
+          IN_DEPLOY: ${{ inputs.deploy_to }}
+          IN_NS: ${{ inputs.deploy_namespace }}
         run: |
           if [ "$EVENT" = "push" ]; then
             F=.act/upgrade_event.json
             jq -e . "$F" >/dev/null || { echo "::error::$F missing or not valid JSON"; exit 1; }
             IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
-            IN_NEW=$(jq -r 'if .inputs.add_new_components == null then "" else (.inputs.add_new_components|tostring) end' "$F")
             IN_BASE=$(jq -r '.inputs.baseline_release // empty' "$F")
+            IN_DEPLOY=$(jq -r '.inputs.deploy_to // empty' "$F"); IN_NS=$(jq -r '.inputs.deploy_namespace // empty' "$F")
           fi
-          IN_MODE=${IN_MODE:-target-only}; IN_NEW=${IN_NEW:-true}; IN_BASE=${IN_BASE:-auto}
+          # new release components with a Helm chart are always added, switched off (enabled: false)
+          IN_NEW=true
+          IN_MODE=${IN_MODE:-target-only}; IN_BASE=${IN_BASE:-auto}; IN_DEPLOY=${IN_DEPLOY:-none}
+          [[ "$IN_DEPLOY" =~ ^(none|staging|prod)$ ]] || { echo "::error::DEPLOY_TO must be none, staging or prod"; exit 1; }
+          [ -z "$IN_NS" ] || [[ "$IN_NS" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || { echo "::error::deploy namespace '$IN_NS' is not a valid Kubernetes name (lowercase letters, digits, '-')"; exit 1; }
           [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || { echo "::error::CHECK_MODE must be target-only or full-path"; exit 1; }
-          [[ "$IN_NEW" =~ ^(true|false)$ ]] || { echo "::error::ADD_NEW_COMPONENTS must be true or false"; exit 1; }
-          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=$IN_NEW"; echo "baseline_release=$IN_BASE"; } >> "$GITHUB_OUTPUT"
-          echo "request ($EVENT): release=$IN_RELEASE mode=$IN_MODE new-components=$IN_NEW baseline=$IN_BASE"
+          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=$IN_NEW"; echo "baseline_release=$IN_BASE"
+            echo "deploy_to=$IN_DEPLOY"; echo "deploy_namespace=$IN_NS"; } >> "$GITHUB_OUTPUT"
+          echo "request ($EVENT): release=$IN_RELEASE mode=$IN_MODE new-components=$IN_NEW baseline=$IN_BASE deploy=$IN_DEPLOY${IN_NS:+ namespace=$IN_NS}"
       - name: Check the release exists
         id: r
         env:
           REL: ${{ steps.req.outputs.target_release }}
+          NS_IN: ${{ steps.req.outputs.deploy_namespace }}
         run: |
           [[ "$REL" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "::error::target_release must look like 26.09 (got '$REL')"; exit 1; }
           URL="$CHANGELOG_URL/release-${REL/./-}/"
@@ -188,6 +202,7 @@ jobs:
             *)   echo "::warning::Could not reach $URL (network/TLS, code '$CODE') — continuing; the Release Planner will read the page" ;;
           esac
           echo "release=$REL" >> "$GITHUB_OUTPUT"; echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "deploy_namespace=${NS_IN:-release${REL/./-}}" >> "$GITHUB_OUTPUT"
           echo "Release $REL found: $URL"
 
   # ===================================================================== 2. Release Planner · plan
@@ -517,7 +532,7 @@ jobs:
             echo
             jq -r '.reasons[]? | "- " + .' "$D/status.json"
             echo
-            echo "What needs a person: **CHECKS.md** in the result branch or the download. Nothing was deployed."
+            echo "What needs a person: **CHECKS.md** in the result branch or the download. The agents deployed nothing$([ "${{ needs.prepare.outputs.deploy_to }}" != none ] && echo "; the ${{ needs.prepare.outputs.deploy_to }} deploy (namespace \`${{ needs.prepare.outputs.deploy_namespace }}\`) runs after the result branch" || echo ".")"
             echo
             cat "$D/RELEASE-NOTES.md"
           } >> "$GITHUB_STEP_SUMMARY"   # diagrams render here
@@ -590,7 +605,7 @@ jobs:
           fi
           MSG=$(printf '%s\n\n%s\n%s' "chore: upgrade Helm charts to Tractus-X $RELEASE ($STATUS)" \
             "Run ${{ github.run_number }} of the Tractus-X release upgrade workflow. Source: ${{ github.ref_name }} @ $BASE." \
-            "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not deployed, not merged.")
+            "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not merged.")
           COMMIT=$(GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
                    GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
                    git commit-tree "$TREE" -p "$PARENT" -m "$MSG")
@@ -601,3 +616,245 @@ jobs:
           { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL) ($WHAT)"; echo;
             echo "Status **$STATUS**. No pull request was created and nothing was merged. Read \`$UPGRADE_DIR/CHECKS.md\` before you use it."; } >> "$GITHUB_STEP_SUMMARY"
           echo "$WHAT $RESULT_BRANCH ($STATUS): $URL"
+
+  # ===================================================================== 7. optional: deploy the result branch through Argo CD (no agent)
+  deploy:
+    name: "Deploy · ${{ needs.prepare.outputs.deploy_to }} · ${{ needs.prepare.outputs.deploy_namespace }}"
+    needs: [prepare, final, publish]
+    if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # GitHub environment: variables, secrets, required reviewers (set them for arena-prod)
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ needs.prepare.outputs.deploy_to }}
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
+      NAMESPACE: ${{ needs.prepare.outputs.deploy_namespace }}
+      CHART_PATH: ${{ needs.prepare.outputs.umbrella }}
+      ARGO_WAIT_MINUTES: "30"
+    steps:
+      - name: Skip under act (local runs do not deploy)
+        if: ${{ env.ACT }}
+        run: echo "local run - nothing is deployed"
+      - name: Settings (from the GitHub environment arena-${{ needs.prepare.outputs.deploy_to }})
+        if: ${{ !env.ACT }}
+        env:
+          V_ARGO_PROJECT: ${{ vars.ARGO_PROJECT }}
+          V_ARGO_DESTINATION: ${{ vars.ARGO_DESTINATION }}
+          V_HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
+          V_VALUES_FILE: ${{ vars.VALUES_FILE }}
+          V_VAULT_KUBECONFIG_PATH: ${{ vars.VAULT_KUBECONFIG_PATH }}
+          V_VAULT_ARGOCD_KUBECONFIG_PATH: ${{ vars.VAULT_ARGOCD_KUBECONFIG_PATH }}
+          V_REGISTRY_SERVER: ${{ vars.REGISTRY_SERVER }}
+          V_PULL_SECRET_NAME: ${{ vars.PULL_SECRET_NAME }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          missing=""
+          for n in ARGO_PROJECT ARGO_DESTINATION VAULT_KUBECONFIG_PATH VAULT_ARGOCD_KUBECONFIG_PATH REGISTRY_SERVER; do
+            v="V_$n"; [ -n "${!v:-}" ] || missing="$missing $n"
+          done
+          [ -z "$missing" ] || fail "set these variables in GitHub: Settings -> Environments -> arena-$TARGET -> Environment variables:$missing"
+          RELNAME="${V_HELM_RELEASE_NAME:-federated}"
+          for x in "$NAMESPACE" "$RELNAME" "$V_ARGO_PROJECT" "$V_ARGO_DESTINATION"; do
+            [[ "$x" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || fail "'$x' is not a valid name (lowercase letters, digits, '-')"
+          done
+          case "$TARGET" in staging) PRUNE=true ;; *) PRUNE=false ;; esac   # prod: Argo CD never deletes resources on its own
+          {
+            echo "ARGO_PROJECT=$V_ARGO_PROJECT"; echo "DESTINATION=$V_ARGO_DESTINATION"; echo "RELNAME=$RELNAME"; echo "PRUNE=$PRUNE"
+            echo "APP=tx-umbrella-$NAMESPACE"; echo "VALUES=${V_VALUES_FILE:-values-$TARGET.yaml}"
+            echo "VAULT_PATH=$V_VAULT_KUBECONFIG_PATH"; echo "VAULT_ARGOCD_PATH=$V_VAULT_ARGOCD_KUBECONFIG_PATH"
+            echo "REGISTRY_SERVER=$V_REGISTRY_SERVER"; echo "PULL_SECRET_NAME=${V_PULL_SECRET_NAME:-harbor-creds}"
+          } >> "$GITHUB_ENV"
+          echo "deploy $RESULT_BRANCH -> $V_ARGO_DESTINATION/$NAMESPACE · Argo CD app tx-umbrella-$NAMESPACE · project $V_ARGO_PROJECT · release $RELNAME"
+      - name: Check out the result branch
+        if: ${{ !env.ACT }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RESULT_BRANCH }}
+      - uses: azure/setup-helm@v4
+        if: ${{ !env.ACT }}
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install kubectl, yq, vault
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && sudo install -m755 kubectl /usr/local/bin/
+          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 && sudo install -m755 /tmp/yq /usr/local/bin/yq; }
+          curl -fsSL https://releases.hashicorp.com/vault/1.21.2/vault_1.21.2_linux_amd64.zip -o /tmp/vault.zip && unzip -q -o /tmp/vault.zip -d /tmp && sudo install -m755 /tmp/vault /usr/local/bin/
+      - name: Connect to the target cluster and the central Argo CD (Vault)
+        if: ${{ !env.ACT }}
+        env:
+          VAULT_ADDR: ${{ needs.prepare.outputs.deploy_to == 'prod' && (secrets.VAULT_ADDR_PROD || secrets.VAULT_ADDR_STAGING || secrets.VAULT_ADDR) || (secrets.VAULT_ADDR_STAGING || secrets.VAULT_ADDR) }}
+          VAULT_TOKEN: ${{ needs.prepare.outputs.deploy_to == 'prod' && (secrets.VAULT_TOKEN_PROD || secrets.VAULT_TOKEN_STAGING || secrets.VAULT_TOKEN) || (secrets.VAULT_TOKEN_STAGING || secrets.VAULT_TOKEN) }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$VAULT_ADDR" ] && [ -n "$VAULT_TOKEN" ] || { echo "::error::Vault address/token secrets missing (VAULT_ADDR_STAGING, VAULT_TOKEN_STAGING / VAULT_TOKEN_PROD)"; exit 1; }
+          vault kv get -field=config "$VAULT_PATH" > "$RUNNER_TEMP/target.kubeconfig"
+          vault kv get -field=config "$VAULT_ARGOCD_PATH" > "$RUNNER_TEMP/argocd.kubeconfig"
+          { echo "KT=$RUNNER_TEMP/target.kubeconfig"; echo "KA=$RUNNER_TEMP/argocd.kubeconfig"; } >> "$GITHUB_ENV"
+          kubectl --kubeconfig "$RUNNER_TEMP/target.kubeconfig" cluster-info | head -1
+          kubectl --kubeconfig "$RUNNER_TEMP/argocd.kubeconfig" get ns argocd >/dev/null && echo "central Argo CD reachable"
+      - name: Check the charts (lint + render with the values file)
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          [ -f "$CHART_PATH/$VALUES" ] || { echo "::error::$CHART_PATH/$VALUES not found on $RESULT_BRANCH"; exit 1; }
+          for c in $(ls -d charts/*/ | sed 's#/$##'); do [ "$c" = "$CHART_PATH" ] || helm dependency build "$c" >/dev/null 2>&1 || true; done
+          helm dependency build "$CHART_PATH"
+          # components exactly as the values file switches them. Settings that name a release namespace
+          # (key nameSpace/namespace with a value like release25-09) are pointed at the deploy namespace.
+          yq -r '.. | select(tag == "!!str") | select((path | .[-1]) == "nameSpace" or (path | .[-1]) == "namespace")
+                 | select(test("^release[0-9]{2}-[0-9]{2}$")) | path | join(".")' "$CHART_PATH/$VALUES" 2>/dev/null \
+            | sort -u | sed "s|\$|=$NAMESPACE|" > /tmp/ns-params.txt || true
+          [ -s /tmp/ns-params.txt ] && { echo "namespace settings in $VALUES set to $NAMESPACE:"; sed 's/^/  /' /tmp/ns-params.txt; } || true
+          SETS=(); while read -r kv; do [ -n "$kv" ] && SETS+=(--set-string "$kv"); done < /tmp/ns-params.txt
+          helm lint "$CHART_PATH" -f "$CHART_PATH/$VALUES" "${SETS[@]}"
+          helm template "$RELNAME" "$CHART_PATH" -n "$NAMESPACE" -f "$CHART_PATH/$VALUES" "${SETS[@]}" > /tmp/rendered.yaml
+          echo "rendered $(grep -c '^kind:' /tmp/rendered.yaml) resources"
+          yq -r 'select(.kind == "Ingress") | .spec.rules[].host' /tmp/rendered.yaml | sort -u > /tmp/hosts.txt
+      - name: Safety checks (namespace, Argo CD project, addresses already in use)
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # 1) the namespace is free, or belongs to this release's own Argo CD app (a re-run of the same release updates it)
+          if kubectl --kubeconfig "$KA" -n argocd get application "$APP" >/dev/null 2>&1; then
+            echo "Argo CD app $APP exists - this run updates it"
+          elif kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" >/dev/null 2>&1; then
+            used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
+            [ "$used" -eq 0 ] || fail "namespace '$NAMESPACE' already has $used workloads from something else - choose another deploy_namespace"
+          fi
+          # 2) the Argo CD project must allow destination + namespace (cluster name or server address, globs allowed)
+          SERVER=$(kubectl --kubeconfig "$KT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          kubectl --kubeconfig "$KA" -n argocd get appproject "$ARGO_PROJECT" -o json > /tmp/project.json 2>/dev/null \
+            || fail "Argo CD project '$ARGO_PROJECT' does not exist"
+          ok=no
+          while IFS='|' read -r dn ds dns; do
+            { [ -n "$dn" ] && [[ "$DESTINATION" == $dn ]]; } || { [ -n "$ds" ] && [[ "$SERVER" == $ds ]]; } || continue
+            [[ "$NAMESPACE" == $dns ]] && { ok=yes; break; }
+          done < <(jq -r '.spec.destinations[]? | [(.name // ""), (.server // ""), (.namespace // "")] | join("|")' /tmp/project.json)
+          if [ "$ok" != yes ]; then
+            echo "Destinations of project $ARGO_PROJECT:"
+            jq -r '.spec.destinations[]? | "  cluster=\(.name // "-")  server=\(.server // "-")  namespace=\(.namespace // "-")"' /tmp/project.json
+            fail "Argo CD project '$ARGO_PROJECT' may not deploy to $DESTINATION/$NAMESPACE - add the namespace (e.g. release*) to the project's destinations"
+          fi
+          # 3) the addresses must not be used by an Ingress in another namespace (two installs on one host would clash -
+          #    on prod that could take traffic away from the running prod)
+          kubectl --kubeconfig "$KT" get ingress -A -o json \
+            | jq -r --arg ns "$NAMESPACE" '.items[] | select(.metadata.namespace != $ns) | .metadata.namespace as $n | .spec.rules[]? | select(.host) | "\(.host) \($n)"' \
+            | sort -u > /tmp/hosts-in-use.txt
+          clash=$(awk 'NR==FNR{h[$1]; next} ($1 in h)' /tmp/hosts.txt /tmp/hosts-in-use.txt || true)
+          if [ -n "$clash" ]; then
+            echo "addresses from $VALUES that another namespace already uses (host, namespace):"; echo "$clash" | sed 's/^/  /'
+            fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a values file with other hosts (VALUES_FILE in arena-$TARGET) or remove the other install first"
+          fi
+          echo "safety checks passed: namespace free or own app, project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE, $(wc -l < /tmp/hosts.txt) addresses free"
+      - name: Namespace and image pull secret
+        if: ${{ !env.ACT }}
+        env:
+          HBR_USERNAME: ${{ secrets.HBR_USERNAME }}
+          HBR_PASSWORD: ${{ secrets.HBR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          kubectl --kubeconfig "$KT" create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl --kubeconfig "$KT" apply -f -
+          if [ -n "${HBR_USERNAME:-}" ] && [ -n "${HBR_PASSWORD:-}" ]; then
+            kubectl --kubeconfig "$KT" create secret docker-registry "$PULL_SECRET_NAME" --docker-server="$REGISTRY_SERVER" \
+              --docker-username="$HBR_USERNAME" --docker-password="$HBR_PASSWORD" -n "$NAMESPACE" --dry-run=client -o yaml \
+              | kubectl --kubeconfig "$KT" apply -f -
+            echo "pull secret $PULL_SECRET_NAME created/updated in $NAMESPACE"
+          elif grep -q "$PULL_SECRET_NAME" "$CHART_PATH/$VALUES"; then
+            echo "::warning::$VALUES uses '$PULL_SECRET_NAME' but the secrets HBR_USERNAME / HBR_PASSWORD are missing - private images will not pull"
+          fi
+      - name: Apply the Argo CD Application
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          A=/tmp/application.yaml
+          cat > "$A" <<EOF
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: $APP
+            namespace: argocd
+            labels:
+              app.kubernetes.io/name: tx-umbrella
+              app.kubernetes.io/component: $TARGET
+              app.kubernetes.io/managed-by: github-actions
+              tractusx.arena2036.de/release: "${RELEASE/./-}"
+            finalizers:
+              - resources-finalizer.argocd.argoproj.io
+          spec:
+            project: $ARGO_PROJECT
+            source:
+              repoURL: https://github.com/${{ github.repository }}.git
+              targetRevision: $RESULT_BRANCH
+              path: $CHART_PATH
+              helm:
+                releaseName: $RELNAME
+                valueFiles:
+                  - $VALUES
+                parameters: []
+            destination:
+              name: $DESTINATION
+              namespace: $NAMESPACE
+            syncPolicy:
+              automated:
+                prune: $PRUNE
+                selfHeal: true
+              syncOptions:
+                - CreateNamespace=true
+                - PruneLast=true
+            revisionHistoryLimit: 3
+          EOF
+          while IFS='=' read -r k v; do
+            [ -n "$k" ] && K="$k" V="$v" yq -i '.spec.source.helm.parameters += [{"name": strenv(K), "value": strenv(V), "forceString": true}]' "$A"
+          done < /tmp/ns-params.txt
+          echo "Argo CD Application:"; cat "$A"
+          kubectl --kubeconfig "$KA" apply -f "$A"
+          kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
+      - name: Wait until Argo CD reports Synced and Healthy
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          end=$((SECONDS + ARGO_WAIT_MINUTES * 60))
+          while true; do
+            S=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{.status.sync.status} {.status.health.status}')
+            echo "$(date +%T) $S"
+            C=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}' 2>/dev/null | grep -i error || true)
+            [ -z "$C" ] || { echo "::error::Argo CD reports: $C"; exit 1; }
+            [ "$S" = "Synced Healthy" ] && break
+            if [ $SECONDS -ge $end ]; then
+              echo "::error::not Synced/Healthy after $ARGO_WAIT_MINUTES minutes. Resources that are not healthy:"
+              kubectl --kubeconfig "$KA" -n argocd get application "$APP" \
+                -o jsonpath='{range .status.resources[?(@.health.status!="Healthy")]}{.kind}/{.name}: {.health.status} {.health.message}{"\n"}{end}' || true
+              exit 1
+            fi
+            sleep 20
+          done
+      - name: Test — every pod ready, addresses answer over HTTPS
+        if: ${{ !env.ACT }}
+        run: |
+          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o wide
+          kubectl --kubeconfig "$KT" wait pods -n "$NAMESPACE" --all --for=condition=Ready --timeout=10m --field-selector=status.phase!=Succeeded
+          fail=0
+          while read -r h; do
+            [ -n "$h" ] || continue
+            code=000
+            for i in $(seq 1 10); do code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$h/" || true); [ "$code" != "000" ] && break; sleep 15; done
+            if [ "$code" = "000" ]; then echo "FAIL https://$h"; fail=1; else echo "ok   https://$h (HTTP $code)"; fi
+          done < /tmp/hosts.txt
+          [ "$fail" = 0 ] || { echo "::error::some addresses do not answer (DNS, ingress or certificate)"; exit 1; }
+      - name: Summary
+        if: ${{ always() && !env.ACT }}
+        run: |
+          {
+            echo "## Deploy to $TARGET: \`$RESULT_BRANCH\` → \`${DESTINATION:-?}/$NAMESPACE\` (${{ job.status }})"
+            echo; echo "Argo CD app \`${APP:-?}\` · project \`${ARGO_PROJECT:-?}\` · release \`${RELNAME:-?}\` · values \`${VALUES:-?}\` (components as the values file sets them)"
+            echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
+            echo; echo "Remove it: delete the Argo CD app \`${APP:-?}\` (its finalizer removes the resources), then the namespace \`$NAMESPACE\`."
+          } >> "$GITHUB_STEP_SUMMARY"
