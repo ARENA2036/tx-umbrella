@@ -35,11 +35,10 @@ on:
       deploy_namespace:
         description: 'Deployment namespace (created if missing). Empty = from the release, e.g. 26.09 -> release26-09'
         required: false
-  # Start from GitHub without the workflow being on the default branch: push your branch with a change to
+  # Start from GitHub without the workflow being on the default branch: push any branch with a change to
   # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
   # Pushes that change only other files (charts, docs, other workflows) do not start it.
   push:
-    # branches: ['chore/tractusx-release-upgrade-automation']   # only your branch starts a run on push (add more names here if needed)
     paths:
       - '.act/upgrade_event.json'
       - '.claude/agents/**'
