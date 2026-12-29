@@ -660,13 +660,11 @@ jobs:
           curl -fsSLO "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && sudo install -m755 kubectl /usr/local/bin/
           command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 && sudo install -m755 /tmp/yq /usr/local/bin/yq; }
           curl -fsSL https://releases.hashicorp.com/vault/1.21.2/vault_1.21.2_linux_amd64.zip -o /tmp/vault.zip && unzip -q -o /tmp/vault.zip -d /tmp && sudo install -m755 /tmp/vault /usr/local/bin/
-      - name: Discover kubeconfigs from Vault and connect to Argo CD
+      - name: Read known Vault kubeconfigs and discover Argo CD deployment
         if: ${{ !env.ACT }}
         env:
           VAULT_ADDR_STAGING: ${{ secrets.VAULT_ADDR_STAGING }}
           VAULT_TOKEN_STAGING: ${{ secrets.VAULT_TOKEN_STAGING }}
-          VAULT_ADDR_PROD: ${{ secrets.VAULT_ADDR_PROD }}
-          VAULT_TOKEN_PROD: ${{ secrets.VAULT_TOKEN_PROD }}
         run: |
           set -euo pipefail
           umask 077
@@ -697,126 +695,49 @@ jobs:
                        ". Check existing Vault/Kubernetes permissions and connectivity.")
               return result.stdout
 
-          # Use matching address/token pairs; never use staging credentials as a
-          # fallback for the production target or mix tokens between Vault servers.
+          # Both Kubernetes kubeconfigs live in the staging Vault KV v2
+          # engine, as verified in the Vault UI. The name of the Vault
+          # environment does not determine the target Kubernetes cluster.
           clean_env = {k:v for k,v in os.environ.items()
                        if not k.startswith(("VAULT_ADDR", "VAULT_TOKEN"))}
 
-          def vault_env(kind):
-              addr = os.environ.get("VAULT_ADDR_" + kind.upper(), "")
-              token = os.environ.get("VAULT_TOKEN_" + kind.upper(), "")
-              if not addr or not token:
-                  fail("Missing existing GitHub Vault address/token pair for " + kind)
-              return dict(clean_env, VAULT_ADDR=addr, VAULT_TOKEN=token)
+          addr = os.environ.get("VAULT_ADDR_STAGING", "")
+          token = os.environ.get("VAULT_TOKEN_STAGING", "")
+          if not addr or not token:
+              fail("Missing existing GitHub Secrets VAULT_ADDR_STAGING or VAULT_TOKEN_STAGING.")
+          vault_env = dict(clean_env, VAULT_ADDR=addr, VAULT_TOKEN=token)
 
-          def words(path):
-              return set(re.findall(r"[a-z0-9]+", path.lower()))
-
-          def kube_path(path):
-              w = words(path)
-              return ("kubeconfig" in w or {"kube", "config"} <= w or
-                      ("config" in w and bool(w & {"k8s", "kubernetes"})))
-
-          def central_path(path):
-              w = words(path)
-              return kube_path(path) and ("argocd" in w or {"argo", "cd"} <= w)
-
-          def target_path(path, kind):
-              w = words(path)
-              stages = {"staging", "stage"}
-              prods = {"production", "prod"}
-              desired, opposite = (stages, prods) if kind == "staging" else (prods, stages)
-              return kube_path(path) and not central_path(path) and bool(w & desired) and not bool(w & opposite)
-
-          def vault_metadata(args, env):
-              # Report only a fixed error category. Do not log Vault URLs,
-              # tokens, response bodies or secret path names.
+          def fetch(key, dest):
+              # Read only the exact, known KV secret. No secret-engine or
+              # metadata listing is needed. Never print the kubeconfig.
               try:
-                  result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+                  result = subprocess.run(
+                      ["vault", "kv", "get", "-mount=staging", "-field=config", key],
+                      env=vault_env, capture_output=True, text=True, timeout=30)
               except subprocess.TimeoutExpired:
-                  return None, "timeout"
-              if result.returncode == 0:
-                  try:
-                      return json.loads(result.stdout), None
-                  except ValueError:
-                      return None, "unexpected JSON"
-              msg = (result.stderr + " " + result.stdout).lower()
-              if "permission denied" in msg or re.search(r"code:\s*403", msg):
-                  reason = "permission denied (403)"
-              elif re.search(r"code:\s*401", msg) or "invalid token" in msg:
-                  reason = "authentication failed"
-              elif "x509" in msg or "tls" in msg or "certificate" in msg:
-                  reason = "TLS verification failed"
-              elif any(v in msg for v in ("connection refused", "no such host", "i/o timeout", "context deadline exceeded", "network is unreachable")):
-                  reason = "network/connectivity failure"
-              elif re.search(r"code:\s*404", msg) or "no value found" in msg or "no secret exists" in msg or "no controller" in msg:
-                  reason = "not found (404)"
-              else:
-                  reason = "Vault command failed"
-              return None, reason
-
-          def discover(kind):
-              # Enumerate only KV metadata. If the token cannot list all
-              # secret engines, try conventional environment-scoped mounts
-              # directly using the same address/token pair.
-              env = vault_env(kind)
-              mounts, reason = vault_metadata(["vault", "secrets", "list", "-format=json"], env)
-              if mounts is None:
-                  if reason in {"TLS verification failed", "network/connectivity failure", "timeout", "authentication failed"}:
-                      fail("Vault " + kind + " connection check: " + reason + ". Check the existing address/token and runner access.")
-                  candidates = (["staging", "stage"] if kind == "staging" else ["prod", "production"]) + ["secret", "kv"]
-                  print("::warning::Vault " + kind + " cannot enumerate secret engines (" + reason + "). Trying direct KV metadata listing on conventional mounts; no administrative access required.")
-              else:
-                  if not isinstance(mounts, dict):
-                      fail("Unexpected Vault secret-engine list response.")
-                  candidates = [m.rstrip("/") for m, info in sorted(mounts.items())
-                                if isinstance(info, dict) and info.get("type") == "kv"]
-              found, visits, readable = [], 0, 0
-              failures = set()
-              queue = [(m, "", 0) for m in candidates]
-              while queue:
-                  mount, path, depth = queue.pop(0)
-                  visits += 1
-                  if visits > 200 or depth > 7:
-                      fail("Vault discovery limit reached. Kubeconfig metadata must be identifiable without a broad scan.")
-                  keys, reason = vault_metadata(["vault", "kv", "list", "-format=json", "-mount=" + mount, path or "/"], env)
-                  if keys is None:
-                      failures.add(reason)
-                      if reason in {"TLS verification failed", "network/connectivity failure", "timeout", "authentication failed"}:
-                          fail("Vault " + kind + " KV metadata listing: " + reason + ".")
-                      continue
-                  readable += 1
-                  if not isinstance(keys, list):
-                      fail("Unexpected Vault KV list response.")
-                  for key in keys:
-                      if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/?", key) or key.rstrip("/") in {".", ".."}:
-                          continue
-                      entry = path + key
-                      if key.endswith("/"):
-                          queue.append((mount, entry, depth + 1))
-                      else:
-                          found.append((mount, entry))
-              if not readable:
-                  detail = ", ".join(sorted(failures)) or "no KV mounts discovered"
-                  fail("Vault " + kind + " could not list any relevant KV metadata (" + detail + "). Need list access on the existing kubeconfig KV metadata paths, or their exact non-secret path names. No cluster was contacted.")
-              return env, found
-
-          def choose(items, predicate, role, required=True):
-              matches = sorted(set((m,p) for m,p in items if predicate(m + "/" + p)))
-              if len(matches) > 1:
-                  fail("Multiple Vault kubeconfig paths match " + role + "; refusing to guess.")
-              if not matches and required:
-                  fail("No uniquely named Vault kubeconfig found for " + role +
-                       ". The token must permit listing the relevant KV metadata.")
-              return matches[0] if matches else None
-
-          def fetch(env, pair, dest):
-              mount, key = pair
-              data = run(["vault", "kv", "get", "-mount=" + mount, "-field=config", key], env)
-              if not data.strip():
-                  fail("The selected kubeconfig has no config field.")
-              dest.write_text(data)
+                  fail("Vault read timed out for staging/" + key)
+              if result.returncode:
+                  msg = (result.stderr + " " + result.stdout).lower()
+                  if "permission denied" in msg or re.search(r"code:\s*403", msg):
+                      reason = "permission denied (403); check read access to staging/data/" + key
+                  elif re.search(r"code:\s*401", msg) or "invalid token" in msg:
+                      reason = "authentication failed"
+                  elif "field" in msg and ("not present" in msg or "not found" in msg or "does not exist" in msg):
+                      reason = "the expected config field was not found"
+                  elif "x509" in msg or "tls" in msg or "certificate" in msg:
+                      reason = "TLS verification failed"
+                  elif any(v in msg for v in ("connection refused", "no such host", "i/o timeout", "context deadline exceeded", "network is unreachable")):
+                      reason = "network/connectivity failure"
+                  elif re.search(r"code:\s*404", msg) or "no value found" in msg or "no secret exists" in msg:
+                      reason = "secret path not found (404)"
+                  else:
+                      reason = "Vault KV read failed; check the path, config field and read permission"
+                  fail("Vault read failed for staging/" + key + ": " + reason + ".")
+              if not result.stdout.strip():
+                  fail("The config field is empty for staging/" + key)
+              dest.write_text(result.stdout)
               dest.chmod(0o600)
+              print("Read kubeconfig from staging/" + key + " (content hidden)")
 
           def kube(path, *args):
               return run(["kubectl", "--kubeconfig", str(path), "--request-timeout=20s", *args], clean_env)
@@ -831,22 +752,19 @@ jobs:
           def cluster_uid(path):
               return kube(path, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").strip()
 
-          env, items = discover(target)
+          paths = {"staging": "infra/cluster-staging", "prod": "infra/cluster-prod"}
+          if target not in paths:
+              fail("Unsupported Kubernetes deployment target.")
           kt, ka = temp / "target.kubeconfig", temp / "argocd.kubeconfig"
-          fetch(env, choose(items, lambda p: target_path(p, target), target), kt)
-          central = choose(items, central_path, "central Argo CD", required=False)
-          if central:
-              fetch(env, central, ka)
-          elif target == "prod":
-              # The central Argo CD is hosted on production; verify its API below.
-              ka.write_text(kt.read_text())
-              ka.chmod(0o600)
+          # Central Argo CD runs on production. Read its kubeconfig once
+          # and reuse it for production deployment; for staging, read
+          # the separate staging cluster kubeconfig as the target.
+          fetch(paths["prod"], ka)
+          if target == "prod":
+              kt.write_text(ka.read_text())
+              kt.chmod(0o600)
           else:
-              prod_env, prod_items = discover("prod")
-              pair = choose(prod_items, central_path, "central Argo CD", required=False)
-              if not pair:
-                  pair = choose(prod_items, lambda p: target_path(p, "prod"), "production/central Argo CD")
-              fetch(prod_env, pair, ka)
+              fetch(paths["staging"], kt)
 
           server = api_server(kt)
           api_server(ka)
