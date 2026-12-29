@@ -619,7 +619,7 @@ jobs:
     if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # GitHub environment: variables, secrets, required reviewers (set them for arena-prod)
+    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # GitHub environment: secrets and required reviewers, if configured
     permissions:
       contents: read
     env:
@@ -633,25 +633,25 @@ jobs:
       - name: Skip under act (local runs do not deploy)
         if: ${{ env.ACT }}
         run: echo "local run - nothing is deployed"
-      - name: Settings (from the GitHub environment arena-${{ needs.prepare.outputs.deploy_to }})
+      - name: Settings (deployment configuration in this workflow)
         if: ${{ !env.ACT }}
         env:
-          V_ARGO_PROJECT: ${{ vars.ARGO_PROJECT }}
-          V_ARGO_DESTINATION: ${{ vars.ARGO_DESTINATION }}
-          V_HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
-          V_VALUES_FILE: ${{ vars.VALUES_FILE }}
-          V_VAULT_KUBECONFIG_PATH: ${{ vars.VAULT_KUBECONFIG_PATH }}
-          V_VAULT_ARGOCD_KUBECONFIG_PATH: ${{ vars.VAULT_ARGOCD_KUBECONFIG_PATH }}
-          V_REGISTRY_SERVER: ${{ vars.REGISTRY_SERVER }}
-          V_PULL_SECRET_NAME: ${{ vars.PULL_SECRET_NAME }}
+          V_ARGO_PROJECT: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_PROJECT' || 'REPLACE_STAGING_PROJECT' }}
+          V_ARGO_DESTINATION: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_CLUSTER' || 'REPLACE_STAGING_CLUSTER' }}
+          V_HELM_RELEASE_NAME: federated
+          V_VALUES_FILE: values-${{ needs.prepare.outputs.deploy_to }}.yaml
+          V_VAULT_KUBECONFIG_PATH: ${{ needs.prepare.outputs.deploy_to == 'prod' && 'REPLACE_PROD_VAULT_PATH' || 'REPLACE_STAGING_VAULT_PATH' }}
+          V_VAULT_ARGOCD_KUBECONFIG_PATH: REPLACE_ARGOCD_VAULT_PATH
+          V_REGISTRY_SERVER: REPLACE_HARBOR_HOSTNAME
+          V_PULL_SECRET_NAME: harbor-creds
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
           missing=""
           for n in ARGO_PROJECT ARGO_DESTINATION VAULT_KUBECONFIG_PATH VAULT_ARGOCD_KUBECONFIG_PATH REGISTRY_SERVER; do
-            v="V_$n"; [ -n "${!v:-}" ] || missing="$missing $n"
+            v="V_$n"; value="${!v:-}"; [[ -n "$value" && "$value" != REPLACE_* ]] || missing="$missing $n"
           done
-          [ -z "$missing" ] || fail "set these variables in GitHub: Settings -> Environments -> arena-$TARGET -> Environment variables:$missing"
+          [ -z "$missing" ] || fail "replace the deployment configuration placeholders in this workflow for $TARGET:$missing"
           RELNAME="${V_HELM_RELEASE_NAME:-federated}"
           for x in "$NAMESPACE" "$RELNAME" "$V_ARGO_PROJECT" "$V_ARGO_DESTINATION"; do
             [[ "$x" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || fail "'$x' is not a valid name (lowercase letters, digits, '-')"
@@ -746,7 +746,7 @@ jobs:
           clash=$(awk 'NR==FNR{h[$1]; next} ($1 in h)' /tmp/hosts.txt /tmp/hosts-in-use.txt || true)
           if [ -n "$clash" ]; then
             echo "addresses from $VALUES that another namespace already uses (host, namespace):"; echo "$clash" | sed 's/^/  /'
-            fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a values file with other hosts (VALUES_FILE in arena-$TARGET) or remove the other install first"
+            fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a values file with other hosts (V_VALUES_FILE in this workflow) or remove the other install first"
           fi
           echo "safety checks passed: namespace free or own app, project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE, $(wc -l < /tmp/hosts.txt) addresses free"
       - name: Namespace and image pull secret
