@@ -606,6 +606,8 @@ jobs:
     if: ${{ needs.final.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      result_sha: ${{ steps.result.outputs.result_sha }}
     permissions:
       contents: write          # only this job, which runs no agent; it pushes one NEW branch and nothing else
     env:
@@ -626,6 +628,7 @@ jobs:
           name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
           path: /tmp/result
       - name: Create or update the result branch and push it
+        id: result
         if: ${{ !env.ACT }}
         run: |
           case "$RESULT_BRANCH" in develop|main|master|*/develop|*/main|*/master) echo "::error::refusing '$RESULT_BRANCH'"; exit 1 ;; esac
@@ -647,6 +650,7 @@ jobs:
           if git fetch -q origin "refs/heads/$RESULT_BRANCH:refs/remotes/origin/$RESULT_BRANCH" 2>/dev/null; then
             PARENT=$(git rev-parse "origin/$RESULT_BRANCH"); WHAT="updated"
             if [ "$(git rev-parse "$PARENT^{tree}")" = "$TREE" ]; then
+              echo "result_sha=$PARENT" >> "$GITHUB_OUTPUT"
               echo "Result branch $RESULT_BRANCH already has exactly this result - nothing to push"
               echo "## Result branch: \`$RESULT_BRANCH\` - unchanged (same result as before)" >> "$GITHUB_STEP_SUMMARY"; exit 0
             fi
@@ -662,6 +666,7 @@ jobs:
           echo "files changed by this run:"; git diff --name-only "$PARENT" "$COMMIT" | sed 's/^/  /'
           # push exactly this one branch, fast-forward only (no force); the push fails if someone else changed it meanwhile
           git push origin "$COMMIT:refs/heads/$RESULT_BRANCH"
+          echo "result_sha=$COMMIT" >> "$GITHUB_OUTPUT"
           URL="${{ github.server_url }}/${{ github.repository }}/tree/$RESULT_BRANCH"
           { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL) ($WHAT)"; echo;
             echo "Status **$STATUS**. No pull request was created and nothing was merged. Read \`$UPGRADE_DIR/CHECKS.md\` before you use it."; } >> "$GITHUB_STEP_SUMMARY"
@@ -688,6 +693,7 @@ jobs:
       EVENT: ${{ github.event_name }}
       RELEASE: ${{ needs.prepare.outputs.release }}
       RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
+      PUBLISHED_SHA: ${{ needs.publish.outputs.result_sha }}
       NAMESPACE: ${{ needs.prepare.outputs.deploy_namespace }}
       CHART_PATH: ${{ needs.prepare.outputs.umbrella }}
       ARGO_WAIT_MINUTES: "30"
@@ -718,7 +724,7 @@ jobs:
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RESULT_BRANCH }}
+          ref: ${{ env.PUBLISHED_SHA }}
       - uses: azure/setup-helm@v4
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         with:
@@ -1113,19 +1119,342 @@ jobs:
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           set -euo pipefail
-          # Never make an unresolved isolated release or production upgrade live.
-          if [ "$TARGET" = prod ] || [ "$ISOLATED_HOSTS" = true ]; then
-            D="docs/upgrade/$RELEASE/status.json"
-            [ -f "$D" ] && jq -e '.status == "COMPLETE"' "$D" >/dev/null \
-              || { echo "::error::Production or isolated deployment requires COMPLETE upgrade status. Review CHECKS.md for blockers before retrying."; exit 1; }
-          fi
-          # Pin to the checked-out, validated commit instead of allowing an
-          # automatic sync from a moving result branch after the checks.
-          echo "DEPLOY_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          D="docs/upgrade/$RELEASE/status.json"
+          fail() { echo "::error::$*"; exit 1; }
+          [ -f "$D" ] || fail "Published upgrade status is missing."
+          STATUS=$(jq -er '.status' "$D")
+          # A new isolated namespace may have non-applicable disabled-chart
+          # blockers. Never apply a blocked result before the scoped gate passes.
+          SCOPED=false
+          case "$STATUS" in
+            COMPLETE) ;;
+            COMPLETE_WITH_BLOCKERS)
+              [ "$OPERATION" = install ] && [ "$ISOLATED_HOSTS" = true ] || fail "Existing release upgrades require COMPLETE status. Review CHECKS.md."
+              SCOPED=true
+              echo "Fresh installation: checking applicable blockers against actual Helm dependency conditions and rendering." ;;
+            *) fail "Upgrade status is not deployable: $STATUS" ;;
+          esac
+          SHA=$(git rev-parse HEAD)
+          [[ "$PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$SHA" = "$PUBLISHED_SHA" ] || fail "Checkout is not the exact chart commit published by this run."
+          { echo "SCOPED_REVIEW_REQUIRED=$SCOPED"; echo "DEPLOY_REVISION=$SHA"; } >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        name: Read structured upgrade findings from this run
+        if: ${{ !env.ACT && env.OPERATION == 'install' && env.SCOPED_REVIEW_REQUIRED == 'true' }}
+        with:
+          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
+          path: ${{ runner.temp }}/tx-deploy-review
+      - name: Prepare the component-aware fresh-install gate
+        if: ${{ !env.ACT && env.OPERATION == 'install' && env.SCOPED_REVIEW_REQUIRED == 'true' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/tx-component-review.py" <<'PY_SCOPE'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          import yaml
+
+          def fail(message):
+              raise SystemExit("::error::" + message)
+
+          def read_json(path):
+              obj = json.loads(path.read_text())
+              if not isinstance(obj, dict):
+                  fail("Structured upgrade report is not an object: " + path.name)
+              return obj
+
+          def dep_names(dep):
+              return {str(dep.get(k, "")).casefold() for k in ("name", "alias") if dep.get(k)}
+
+          def value_at(values, path):
+              current = values
+              for key in path.split("."):
+                  if not isinstance(current, dict) or key not in current:
+                      return None
+                  current = current[key]
+              return current
+
+          def clearly_disabled_components(chart, effective, rendered):
+              # Do not infer enabled status from arbitrary booleans. Recognize a
+              # direct Helm dependency with an explicit false condition, and
+              # corroborate that it produced no templates in the actual render.
+              chart_meta = yaml.safe_load((chart / "Chart.yaml").read_text()) or {}
+              deps = chart_meta.get("dependencies") or []
+              if not isinstance(deps, list):
+                  fail("Invalid umbrella dependency metadata.")
+              other_deps = set()
+              for other in Path("charts").glob("*/Chart.yaml"):
+                  if other.resolve() == (chart / "Chart.yaml").resolve():
+                      continue
+                  data = yaml.safe_load(other.read_text()) or {}
+                  for dep in data.get("dependencies") or []:
+                      other_deps.update(dep_names(dep))
+              sources = [line.strip().casefold().split("/") for line in rendered.splitlines()
+                         if line.startswith("# Source: ")]
+              # A missing source inventory is not proof that a dependency is disabled.
+              if not sources:
+                  fail("Helm render has no source markers; cannot scope blockers safely.")
+              enabled_or_unknown, disabled = set(), set()
+              for dep in deps:
+                  names = dep_names(dep)
+                  condition = dep.get("condition", "")
+                  # Only one plain condition path is accepted automatically.
+                  # More complex tags/conditions require human review.
+                  if (not names or not isinstance(condition, str)
+                          or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", condition)
+                          or not condition.endswith(".enabled") or dep.get("tags")
+                          or value_at(effective, condition) is not False):
+                      enabled_or_unknown.update(names)
+                      continue
+                  # Alias and canonical chart names must both be absent from
+                  # every rendered chart path; never defer an active alias.
+                  if any(names.intersection(parts) for parts in sources):
+                      enabled_or_unknown.update(names)
+                      continue
+                  disabled.update(names)
+              return disabled - enabled_or_unknown - other_deps
+
+          def review(effective, chart, rendered, connector_keys=None, connector_versions=None):
+              release, target = os.environ["RELEASE"], os.environ["TARGET"]
+              if os.environ.get("OPERATION") != "install" or os.environ.get("ISOLATED_HOSTS") != "true":
+                  fail("Component-scoped review applies only to fresh isolated installations.")
+              root = Path(os.environ["RUNNER_TEMP"]) / "tx-deploy-review"
+              # The artifact is from the current workflow run, not arbitrary
+              # files committed to the branch. Match its status to the pinned checkout.
+              suffix = ("docs", "upgrade", release)
+              matches = [p for p in root.rglob("status.json") if tuple(p.parent.parts[-3:]) == suffix]
+              if len(matches) != 1:
+                  fail("Cannot identify exactly one structured upgrade report in the run artifact.")
+              report = matches[0].parent
+              status = read_json(matches[0])
+              published = read_json(Path("docs") / "upgrade" / release / "status.json")
+              if status != published or status.get("status") != "COMPLETE_WITH_BLOCKERS" or status.get("computed") != "COMPLETE_WITH_BLOCKERS":
+                  fail("Artifact and published computed status do not match; review cannot proceed.")
+              plan = read_json(report / "plan.json")
+              security = read_json(report / "security-report.json")
+              validation = read_json(report / "validation.json")
+              if plan.get("release") != release or validation.get("overall") != "pass" or validation.get("deployed") is not False:
+                  fail("Release identity or validation report is invalid.")
+              checks = validation.get("checks")
+              changes, unresolved, findings = plan.get("changes"), plan.get("unresolved"), security.get("findings")
+              if not all(isinstance(x, list) for x in (checks, changes, unresolved, findings)) or not checks or not changes:
+                  fail("Required machine-readable check reports are missing or incomplete.")
+              if any(c.get("status") != "pass" for c in checks) or any(c.get("status") != "applied" for c in changes):
+                  fail("At least one chart check or planned change is not complete.")
+              if any(x.get("severity") not in {"blocker", "high", "medium", "info", "low"} for x in unresolved) or any(x.get("severity") not in {"critical", "high", "medium", "low", "info"} for x in findings):
+                  fail("An upgrade finding has an unknown severity.")
+              critical_open = [x for x in unresolved if x.get("severity") in {"blocker", "high"}]
+              critical_security = [x for x in findings if x.get("severity") in {"critical", "high"}]
+              if not critical_open and not critical_security:
+                  fail("Global blocked status has no matching structured findings; manual review required.")
+              disabled = clearly_disabled_components(chart, effective, rendered)
+              # Every automatic deferral must have an exact component match.
+              # Security findings may span multiple settings and components;
+              # high/critical findings are never waived automatically.
+              deferred, resolved, blocked = [], [], []
+              for item in critical_open:
+                  name = str(item.get("component", "")).strip().casefold()
+                  if name in disabled:
+                      deferred.append(item)
+                      continue
+                  # Only the documented connector placeholder finding can be
+                  # resolved by this per-deployment proof, not arbitrary connector blockers.
+                  match = re.fullmatch(r"tractusx-connector (0\.13\.\d+): new setting\(s\) with a placeholder default: (.+)", str(item.get("title", "")))
+                  requested = {k.strip() for k in match.group(2).split(",")} if match else set()
+                  if (name == "tractusx-connector" and match and requested
+                          and match.group(1) in (connector_versions or set())
+                          and requested.issubset(connector_keys or set())):
+                      resolved.append(item)
+                  else:
+                      blocked.append(item)
+              def issue_id(item):
+                  value = str(item.get("id", ""))
+                  return value if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,40}", value) else "unidentified"
+              def component(item):
+                  value = str(item.get("component", ""))
+                  return value if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value) else "unverified scope"
+              summary = [f"## Fresh-install blocker review ({target}, {release})", "", "Global upgrade status: COMPLETE_WITH_BLOCKERS (unchanged).",
+                         "", "Verified disabled chart identities: " + (", ".join(sorted(x for x in disabled if re.fullmatch(r"[a-z0-9_.-]+", x))) or "none")]
+              for x in deferred:
+                  summary.append(f"- Deferred {issue_id(x)} ({component(x)}): disabled dependency emits no templates.")
+              for x in resolved:
+                  summary.append(f"- Resolved for this install {issue_id(x)} ({component(x)}): enabled connector settings verified and context IDs rendered.")
+              for x in blocked:
+                  summary.append(f"- Blocking {issue_id(x)} ({component(x)}): active or unverified component scope.")
+              for x in critical_security:
+                  summary.append(f"- Blocking security finding {issue_id(x)}: resolve or re-review; security findings are not automatically waived.")
+              summary.append("\nDecision: " + ("BLOCKED — review remaining findings." if blocked or critical_security else "PASS — all blocker/high open items are verified disabled or resolved for this installation."))
+              text = "\n".join(summary) + "\n"
+              print(text)
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as out:
+                  out.write(text)
+              if blocked or critical_security:
+                  fail("Applicable or unverified findings remain: " + ", ".join(issue_id(x) for x in blocked + critical_security) + ". See CHECKS.md and the component review summary.")
+          PY_SCOPE
       - uses: actions/setup-python@v5
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS == 'true' }}
         with:
           python-version: '3.12'
+      - name: Prepare stable connector context IDs for isolated deployments
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS == 'true' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/tx-connector-context.py" <<'PY_CONTEXT'
+          import os
+          import re
+          import uuid
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import yaml
+
+          # Official Tractus-X EDC 0.13 migration and Helm documentation:
+          # participant.contextId is a mandatory UUID and must never change once set.
+          # The logic is intentionally limited to the documented 0.13 schema.
+          REQUIRED = {"participant.id", "participant.bpnl", "participant.contextId",
+                      "dcp.sts.oauth.client.id", "dcp.sts.oauth.client.secret_alias", "dcp.sts.oauth.token_url"}
+
+          def fail(message):
+              raise SystemExit("::error::" + message)
+
+          def get(node, path):
+              for key in path:
+                  if not isinstance(node, dict) or key not in node:
+                      return None
+                  node = node[key]
+              return node
+
+          def put(node, path, value):
+              for key in path[:-1]:
+                  node = node.setdefault(key, {})
+              node[path[-1]] = value
+
+          def merge(dst, delta):
+              for key, value in delta.items():
+                  if key in dst and isinstance(dst[key], dict) and isinstance(value, dict):
+                      merge(dst[key], value)
+                  else:
+                      dst[key] = value
+              return dst
+
+          def configured(value):
+              return (isinstance(value, str) and bool(value.strip())
+                      and not re.search(r"(?i)change[ _-]*me|replace[ _-]*me|placeholder|redacted|^todo$|^\*+$", value)
+                      and "{{" not in value and "${" not in value)
+
+          def is_uuid(value):
+              try:
+                  return isinstance(value, str) and str(uuid.UUID(value)).lower() == value.lower()
+              except (ValueError, AttributeError):
+                  return False
+
+          def chart_paths(rendered):
+              return {tuple(re.findall(r"(?:^|/)charts/([^/]+)", line[len("# Source: "):]))
+                      for line in rendered.splitlines() if line.startswith("# Source: ") and "/charts/" in line}
+
+          def connectors(node, path=()):
+              if isinstance(node, dict):
+                  for key, value in node.items():
+                      p = path + (str(key),)
+                      if key == "tractusx-connector" and isinstance(value, dict):
+                          yield p, value
+                      yield from connectors(value, p)
+
+          def version_evidence():
+              versions = set()
+              for p in Path("charts").glob("*/Chart.yaml"):
+                  meta = yaml.safe_load(p.read_text()) or {}
+                  for dep in meta.get("dependencies") or []:
+                      if dep.get("name") == "tractusx-connector":
+                          versions.add(str(dep.get("version", "")))
+              return versions
+
+          def plan(effective, rendered, previous_values=None):
+              sources = {p for p in chart_paths(rendered) if p and p[-1] == "tractusx-connector"}
+              versions = version_evidence()
+              # Do not infer identity or schema for unknown versions, aliases or
+              # externally supplied connector runtimes.
+              if not sources or not versions or any(not re.fullmatch(r"0\.13\.\d+", v) for v in versions):
+                  if previous_values and any(configured(get(n, ("participant", "contextId"))) for _, n in connectors(previous_values)):
+                      fail("Cannot safely preserve previously configured connector context IDs for the new chart schema.")
+                  return {}, {}, set()
+              available = dict(connectors(effective))
+              if not sources.issubset(available):
+                  fail("A rendered Tractus-X connector could not be matched to its effective Helm values.")
+              delta, expected = {}, {}
+              for path in sorted(sources):
+                  value = available[path]
+                  label = ".".join(path)
+                  participant = value.get("participant") or {}
+                  context = participant.get("contextId")
+                  prev = get(previous_values or {}, path + ("participant", "contextId"))
+                  if prev is not None:
+                      if not is_uuid(prev):
+                          fail("Existing Argo CD connector context ID is invalid: " + label)
+                      if is_uuid(context) and context.lower() != prev.lower():
+                          fail("Refusing to change an existing participant context ID: " + label)
+                      context = prev  # retain the exact ID across upgrades
+                  elif not is_uuid(context):
+                      if os.environ.get("OPERATION") != "install":
+                          fail("Existing connector context ID is missing or invalid; never generate a new ID for an in-place upgrade: " + label)
+                      if context is not None and (not isinstance(context, str) or not re.fullmatch(r"(?i)\s*(?:UUID\s+CHANGEME|CHANGEME|CHANGE_ME|REPLACE_ME)?\s*", context)):
+                          fail("Configured participant.contextId is not a valid UUID: " + label)
+                      # Generate once logically: stable for this repository,
+                      # cluster, release namespace and chart instance, including retries.
+                      seed = "/".join((os.environ["PROJECT_URL"], os.environ["TARGET"], os.environ["NAMESPACE"], label))
+                      context = str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
+                  if context.lower() in {v.lower() for v in expected.values()}:
+                      fail("Duplicate context ID for enabled connectors: " + label)
+                  token = get(value, ("dcp", "sts", "oauth", "token_url"))
+                  token_parts = urlsplit(token) if configured(token) else None
+                  did, bpn = participant.get("id"), participant.get("bpnl")
+                  issuer = get(value, ("dcp", "trustedIssuers"))
+                  valid = {"participant.id": configured(did) and did.startswith("did:"),
+                           "participant.bpnl": configured(bpn) and bool(re.fullmatch(r"BPNL[A-Z0-9]{12}", bpn)),
+                           "participant.contextId": is_uuid(context),
+                           "dcp.sts.oauth.client.id": configured(get(value, ("dcp", "sts", "oauth", "client", "id"))),
+                           "dcp.sts.oauth.client.secret_alias": configured(get(value, ("dcp", "sts", "oauth", "client", "secret_alias"))),
+                           "dcp.sts.oauth.token_url": bool(token_parts and token_parts.scheme == "https" and token_parts.hostname and not token_parts.username and not token_parts.password)}
+                  missing = sorted(k for k, ok in valid.items() if not ok)
+                  if missing:
+                      fail("Enabled connector " + label + " requires configured settings: " + ", ".join(missing))
+                  if not isinstance(issuer, list) or not issuer or any(not configured(i if isinstance(i, str) else i.get("id") if isinstance(i, dict) else None) or not (i if isinstance(i, str) else i.get("id", "")).startswith("did:") for i in issuer):
+                      fail("Enabled connector " + label + " needs verified trusted issuer DIDs.")
+                  expected[path] = context
+                  if participant.get("contextId") != context:
+                      put(delta, path + ("participant", "contextId"), context)
+                      print("Prepared stable participant context ID for " + label + " (value hidden).")
+              return delta, expected, versions
+
+          def verify(rendered, expected, versions):
+              if not expected:
+                  return set(), set()
+              found = {p: set() for p in expected}
+              def context_values(node):
+                  if isinstance(node, dict):
+                      if node.get("name") == "EDC_PARTICIPANT_CONTEXT_ID" and isinstance(node.get("value"), str):
+                          yield node["value"]
+                      for k, v in node.items():
+                          if k in {"EDC_PARTICIPANT_CONTEXT_ID", "edc.participant.context.id"} and isinstance(v, str):
+                              yield v
+                          yield from context_values(v)
+                  elif isinstance(node, list):
+                      for v in node:
+                          yield from context_values(v)
+              for document in re.split(r"(?m)^---[ \t]*$", rendered):
+                  paths = chart_paths(document)
+                  for path in paths.intersection(expected):
+                      obj = yaml.safe_load(document)
+                      found[path].update(context_values(obj))
+              for path, context in expected.items():
+                  if found[path] != {context}:
+                      fail("Rendered connector context ID is missing, inconsistent, or still a placeholder: " + ".".join(path))
+              print("Validated the required identity and OAuth settings and rendered stable context IDs for " + str(len(expected)) + " enabled connector(s).")
+              # This proof covers placeholder configuration, not successful
+              # authentication or the existence of the referenced Vault secret.
+              return REQUIRED, versions
+          PY_CONTEXT
       - name: Build and verify release-specific environment hostnames
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS == 'true' }}
         run: |
@@ -1462,7 +1791,17 @@ jobs:
                       fail("Unexpected Helm values probe output.")
                   effective = json.loads(probe_docs[0]["data"]["values.json"])
 
+              import runpy
+              context_module = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "tx-connector-context.py"))
+              previous_values = None
+              if os.environ["OPERATION"] == "upgrade":
+                  prior = json.loads(command(["kubectl", "--kubeconfig", os.environ["KA"], "-n", "argocd", "get", "application", app, "-o", "json"], "Read existing connector context IDs"))
+                  if prior.get("metadata", {}).get("uid") != os.environ["APP_UID"]:
+                      fail("Application identity changed during connector review.")
+                  previous_values = (prior.get("spec", {}).get("source", {}).get("helm", {}).get("valuesObject") or {})
+              identity_delta, context_expected, connector_versions = context_module["plan"](effective, base_text, previous_values)
               overlay, changed = build_overlay(effective, mapping, namespace)
+              context_module["merge"](overlay, identity_delta)
               check_overlay_no_credentials(overlay)
               payload = json.dumps(overlay, ensure_ascii=False)
               if len(payload.encode("utf-8")) > 180000:
@@ -1474,6 +1813,12 @@ jobs:
               command(["helm", "lint", str(chart), "-f", str(values), "-f", str(overlay_path)], "Isolated Helm lint")
               final_text = command(helm + [str(chart)] + args, "Isolated Helm render")
               final = manifests(final_text)
+              proven_keys, proven_versions = context_module["verify"](final_text, context_expected, connector_versions)
+              if os.environ.get("SCOPED_REVIEW_REQUIRED") == "true":
+                  review_module = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "tx-component-review.py"))
+                  review_module["review"](effective, chart, final_text, proven_keys, proven_versions)
+                  with Path(os.environ["GITHUB_ENV"]).open("a") as env_file:
+                      env_file.write("SCOPED_REVIEW_PASSED=true\n")
               existing = json.loads(command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get", "ingress", "-A", "-o", "json"],
                                             "Read existing ingress hosts", 30))["items"]
               validate_rendered(final, mapping, namespace, existing)
@@ -1516,6 +1861,9 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
+          if [ "${SCOPED_REVIEW_REQUIRED:-false}" = true ]; then
+            [ "${SCOPED_REVIEW_PASSED:-false}" = true ] || fail "Required component-scoped blocker review has not passed"
+          fi
           # 1) the namespace is free, or belongs to this release's own Argo CD app (a re-run of the same release updates it)
           current_uid=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" --ignore-not-found -o jsonpath='{.metadata.uid}')
           if [ -n "$current_uid" ]; then
