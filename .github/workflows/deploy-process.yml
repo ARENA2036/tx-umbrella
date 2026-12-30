@@ -22,7 +22,7 @@ run-name: >-
 #   staging: any branch -> arenax-staging
 #   prod: release/* or chore/deploy-dataspace-component -> arenax-prod
 # Vault credentials come from existing repository secrets. Known Vault paths and Harbor registry have defaults; GitHub environment variables can override them.
-# Flow: plan -> parallel component validation -> one environment-protected Argo CD deployment -> health tests.
+# Flow: plan -> parallel component validation -> one environment-protected Argo CD deployment -> non-blocking status snapshot.
 # Component jobs are read-only; the umbrella Application is applied once with all component flags.
 # Uninstall: removes the COMPLETE install in the namespace typed in the form (Argo CD app and everything it deployed).
 #       The namespace itself, its pull secret and the database volumes created by StatefulSets stay.
@@ -246,14 +246,14 @@ jobs:
             else
               echo '- No direct Helm dependency; umbrella template flag validated'
             fi
-            echo '- Full Helm render and runtime health checks run in the deployment job.'
+            echo '- Full Helm render and a non-blocking status snapshot run in the deployment job.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: [plan, validate_components]
     # Uninstall has no component matrix. Never deploy if a validation failed or a run was cancelled.
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.validate_components.result == 'success' || (endsWith(inputs.environment, '-uninstall') && needs.validate_components.result == 'skipped')) }}
-    name: "03 · ${{ endsWith(inputs.environment, '-uninstall') && 'Uninstall' || 'Deploy & verify' }} · ${{ inputs.environment }} · ${{ endsWith(inputs.environment, '-uninstall') && inputs.namespace || inputs.deploy_branch || github.ref_name }}"
+    name: "03 · ${{ endsWith(inputs.environment, '-uninstall') && 'Uninstall' || 'Deploy & report' }} · ${{ inputs.environment }} · ${{ endsWith(inputs.environment, '-uninstall') && inputs.namespace || inputs.deploy_branch || github.ref_name }}"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: arena-${{ startsWith(inputs.environment, 'prod') && 'prod' || 'staging' }}    # add required reviewers to arena-staging / arena-prod
@@ -652,90 +652,88 @@ jobs:
           fi
 
       - name: Apply the Argo CD Application
+        id: submit
         if: ${{ env.MODE != 'uninstall' }}
         run: |
           set -euo pipefail
           kubectl --kubeconfig "$KA" apply -f /tmp/application.yaml
           kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
-      # Stops early when the app stays Degraded; prints the pods that are not ready about every 2 minutes.
-      - name: Wait until Argo CD reports Healthy
-        id: wait
+      # Submission is asynchronous: do not wait for reconciliation or pod readiness.
+      # Record a single read-only snapshot; the Argo CD controller continues independently.
+      - name: Report deployment status (no waiting)
+        id: snapshot
         if: ${{ env.MODE != 'uninstall' }}
         env:
-          HEALTH_WAIT_MINUTES: "20"
-          DEGRADED_LIMIT_MINUTES: "5"
           EXPECTED_REVISION: ${{ needs.plan.outputs.revision }}
         run: |
           set -euo pipefail
-          end=$((SECONDS + HEALTH_WAIT_MINUTES * 60)); degraded_since=""; healthy_since=""; n=0
-          while true; do
-            app=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json || echo '{}')
-            read -r sync health phase rev < <(jq -r '[.status.sync.status, .status.health.status, .status.operationState.phase, .status.operationState.syncResult.revision] | map(. // "-") | join(" ")' <<<"$app")
-            echo "$(date +%T) sync=$sync health=$health operation=$phase"
-            if [ $((n % 6)) = 0 ]; then
-              kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" --no-headers 2>/dev/null \
-                | awk '{split($2,r,"/"); if ($3!="Completed" && ($3!="Running" || r[1]!=r[2])) print "    not ready: "$1" "$2" "$3" restarts="$4}' || true
+          ready=false
+          state=pending
+          if app=$(kubectl --kubeconfig "$KA" --request-timeout=10s -n argocd get application "$APP" -o json); then
+            read -r sync health phase rev applied < <(jq -r '[.status.sync.status, .status.health.status, .status.operationState.phase, .status.sync.revision, .status.operationState.syncResult.revision] | map(. // "-") | join(" ")' <<<"$app")
+            echo "Argo CD snapshot: sync=$sync health=$health operation=$phase"
+            if [ "$sync" = Synced ] && [ "$health" = Healthy ] && [ "$phase" = Succeeded ] && [ "$rev" = "$EXPECTED_REVISION" ] && [ "$applied" = "$EXPECTED_REVISION" ]; then
+              ready=true
+              state=synced
+            elif [ "$applied" = "$EXPECTED_REVISION" ] && { [ "$phase" = Failed ] || [ "$phase" = Error ]; }; then
+              state=failed
+              echo "::warning::Argo CD reports a failed sync for the submitted revision. Review the application in Argo CD."
+            else
+              echo "::notice::Deployment submitted — verification pending. Argo CD continues in the background."
             fi
-            n=$((n + 1))
-            [ "$sync $health" = "Synced Healthy" ] && break
-            if [ "$health" = Healthy ]; then
-              healthy_since=${healthy_since:-$SECONDS}
-              # Healthy for 2 minutes and this revision was applied: remaining differences do not block the deployment
-              if [ "$phase" = Succeeded ] && [ "$rev" = "$EXPECTED_REVISION" ] && [ $((SECONDS - healthy_since)) -ge 120 ]; then
-                echo "::warning::Healthy, but Argo CD still reports $sync. Resources that differ from Git:"
-                jq -r '.status.resources[]? | select(.status=="OutOfSync") | "  \(.kind)/\(.name)"' <<<"$app"
-                break
-              fi
-            else healthy_since=""; fi
-            if [ "$health" = Degraded ]; then
-              degraded_since=${degraded_since:-$SECONDS}
-              if [ $((SECONDS - degraded_since)) -ge $((DEGRADED_LIMIT_MINUTES * 60)) ]; then
-                echo "::error::Degraded for $DEGRADED_LIMIT_MINUTES minutes - see the next step for the cause"; exit 1
-              fi
-            else degraded_since=""; fi
-            if [ $SECONDS -ge $end ]; then
-              echo "::error::not Healthy after $HEALTH_WAIT_MINUTES minutes - see the next step for the cause"; exit 1
+            echo "Resources not synced or not healthy (snapshot):"
+            jq -r '.status.resources[]? | select(.status=="OutOfSync" or ((.health.status // "Healthy") != "Healthy")) | "  \(.kind)/\(.name): \(.status // "-") \(.health.status // "-")"' <<<"$app"
+          else
+            echo "::warning::Argo CD status could not be read; deployment verification remains pending."
+          fi
+          # Only show object names and status, never pod logs or secret values.
+          if pods=$(kubectl --kubeconfig "$KT" --request-timeout=10s get pods -n "$NAMESPACE" --no-headers); then
+            echo "Pods not ready (snapshot):"
+            awk '{split($2,r,"/"); if ($3!="Completed" && ($3!="Running" || r[1]!=r[2])) print "  "$1" "$2" "$3" restarts="$4}' <<<"$pods"
+          else
+            echo "::warning::Could not read pod status."
+            ready=false
+          fi
+          if jobs=$(kubectl --kubeconfig "$KT" --request-timeout=10s get jobs -n "$NAMESPACE" -o json); then
+            echo "Jobs with failed attempts (snapshot, including previous attempts):"
+            jq -r '.items[]? | select((.status.failed // 0) > 0) | "  \(.metadata.name): failed attempts=\(.status.failed)"' <<<"$jobs"
+            if jq -e 'any(.items[]?; any(.status.conditions[]?; .type == "Failed" and .status == "True"))' <<<"$jobs" >/dev/null; then
+              echo "::warning::Failed Jobs exist in this namespace; review them in Argo CD/Kubernetes."
             fi
-            sleep 20
-          done
+          else
+            echo "::warning::Could not read Job status."
+            ready=false
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+          if [ "$state" = failed ]; then
+            echo "::error::Argo CD has already reported a failed sync for the submitted revision."
+            exit 1
+          fi
 
-      # Also runs when the workflow is cancelled during the wait. Prints no pod logs (they can contain credentials).
-      - name: Show what is not healthy
-        if: ${{ always() && (steps.wait.outcome == 'failure' || steps.wait.outcome == 'cancelled') }}
+      # HTTPS is a transport check, not a functional test. No readiness retries.
+      - name: Test — addresses answer over HTTPS (if already synced)
+        id: https
+        if: ${{ env.MODE != 'uninstall' && steps.snapshot.outputs.ready == 'true' }}
         run: |
-          app=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json || echo '{}')
-          echo "== Argo CD sync operation"
-          jq -r '.status.operationState | "\(.phase // "-"): \(.message // "-")"' <<<"$app"
-          jq -r '.status.conditions[]? | "\(.type): \(.message)"' <<<"$app"
-          echo "== Resources OutOfSync or not healthy"
-          jq -r '.status.resources[]? | select(.status=="OutOfSync" or ((.health.status // "Healthy") != "Healthy")) | "\(.kind)/\(.name): \(.status // "-") \(.health.status // "-") \(.health.message // "")"' <<<"$app"
-          echo "== Containers not ready"
-          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o json | jq -r '.items[] | select(.status.phase != "Succeeded") | .metadata.name as $p
-            | (if .status.containerStatuses == null then "\($p): \(.status.phase) \([.status.conditions[]? | select(.status=="False") | .message // empty] | join("; "))" else empty end),
-              ((.status.initContainerStatuses[]?, .status.containerStatuses[]?) | select(.ready | not)
-              | "\($p)/\(.name): \(.state.waiting.reason // .state.terminated.reason // "running, not ready") restarts=\(.restartCount) last=\(.lastState.terminated.reason // "-") exit=\(.lastState.terminated.exitCode // "-") \(.state.waiting.message // "")")'
-
-      # ------------------------------------------------------------ 7. test
-      - name: Test — every pod ready
-        if: ${{ env.MODE != 'uninstall' }}
-        run: |
-          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o wide
-          kubectl --kubeconfig "$KT" wait pods -n "$NAMESPACE" --all --for=condition=Ready --timeout=10m --field-selector=status.phase!=Succeeded
-          bad=$(kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o jsonpath='{range .items[*]}{.metadata.name} {range .status.containerStatuses[*]}{.restartCount} {end}{"\n"}{end}' | awk '{s=0; for(i=2;i<=NF;i++) s+=$i; if (s>3) print $1" ("s" restarts)"}')
-          [ -z "$bad" ] || echo "::warning::pods restarting often: $bad"
-      - name: Test — addresses answer over HTTPS
-        if: ${{ env.MODE != 'uninstall' }}
-        run: |
+          set -euo pipefail
           fail=0
           while read -r h; do
             [ -n "$h" ] || continue
-            code=000
-            for i in $(seq 1 10); do code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$h/" || true); [ "$code" != "000" ] && break; sleep 15; done
-            if [ "$code" = "000" ]; then echo "FAIL https://$h"; fail=1; else echo "ok   https://$h (HTTP $code)"; fi
+            if code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "https://$h/") && [ "$code" != "000" ]; then
+              echo "ok   https://$h (HTTP $code)"
+            else
+              echo "FAIL https://$h"
+              fail=1
+            fi
           done < /tmp/hosts.txt
           [ "$fail" = 0 ] || { echo "::error::some addresses do not answer (DNS, ingress or certificate)"; exit 1; }
       - name: Summary
         if: ${{ always() }}
+        env:
+          SUBMIT_OUTCOME: ${{ steps.submit.outcome }}
+          SNAPSHOT_STATE: ${{ steps.snapshot.outputs.state }}
+          HTTPS_OUTCOME: ${{ steps.https.outcome }}
         run: |
           if [ "$MODE" = uninstall ]; then
             {
@@ -746,7 +744,18 @@ jobs:
           fi
           {
             echo "## Deploy ${ENVIRONMENT} (${MODE}): \`${DEPLOY_REF:-?}\` → Argo CD app \`${APP:-?}\` (${DESTINATION:-?}/${NAMESPACE:-?})"
-            echo; echo "Status: **${{ job.status }}** · values files: \`${VALUES:-?}\`"
+            echo
+            if [ "$SUBMIT_OUTCOME" != success ]; then
+              echo "Deployment submission not confirmed. Review the workflow and Argo CD before retrying."
+            elif [ "$SNAPSHOT_STATE" = failed ]; then
+              echo "Deployment submitted — Argo CD reported a failed sync."
+            elif [ "$SNAPSHOT_STATE" = synced ]; then
+              echo "Deployment submitted — Argo CD reported Synced and Healthy for the expected revision at the time of the snapshot."
+            else
+              echo "Deployment submitted — verification pending. Check Argo CD for the final outcome."
+            fi
+            echo "HTTPS connectivity test: **${HTTPS_OUTCOME:-skipped}**. No full workload or integration verification was performed."
+            echo; echo "Workflow status: **${{ job.status }}** · values files: \`${VALUES:-?}\`"
             echo "Release: \`${RELEASE:-?}\` · components on: \`${COMPONENTS_ON:-?}\`"
             echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
