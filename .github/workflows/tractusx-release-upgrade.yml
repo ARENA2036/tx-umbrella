@@ -1532,10 +1532,113 @@ jobs:
                   for rule in rules:
                       host = str(rule.get("host") or "").lower()
                       if validate and not HOST.fullmatch(host):
-                          fail("An Ingress has a wildcard, missing or host outside the target environment: " + identity(doc))
+                          # Only print a syntactically valid DNS name, never
+                          # arbitrary rendered configuration or credential text.
+                          shown = host if re.fullmatch(r"(?:\*\.)?[a-z0-9][a-z0-9.-]{0,252}", host) else "<missing or invalid>"
+                          fail("An Ingress has a wildcard, missing or host outside the target environment: " + identity(doc) + " (host: " + shown + "; expected domain: " + DOMAIN + ")")
                       if host:
                           hosts.add(host)
               return hosts
+
+
+          def dtr_ingresses(rendered):
+              # Source comments identify the enabled chart instance, not a guessed
+              # component name or a hostname from an unrelated values block.
+              results = {}
+              for part in re.split(r"(?m)^---[ \t]*$", rendered):
+                  match = re.search(r"(?m)^# Source: (.+/templates/registry/registry-ingress\.yaml)[ \t]*$", part)
+                  if not match:
+                      continue
+                  path = tuple(re.findall(r"(?:^|/)charts/([^/]+)", match.group(1)))
+                  if not path or path[-1] != "digital-twin-registry":
+                      continue
+                  doc = yaml.safe_load(part)
+                  if not isinstance(doc, dict) or doc.get("kind") != "Ingress" or path in results:
+                      fail("Unexpected DTR ingress template output for " + ".".join(path))
+                  results[path] = doc
+              return results
+
+
+          def dtr_ingress_delta(selected, effective, rendered, context_module):
+              # DTR 0.13.0 registry ingress reads registry.host plus
+              # ingress.urlPrefix OR ingress.rules[*].http.paths; it does not read
+              # ingress.hosts. See the pinned upstream registry-ingress.yaml:
+              # https://github.com/eclipse-tractusx/sldt-digital-twin-registry/blob/digital-twin-registry-0.13.0/charts/registry/templates/registry/registry-ingress.yaml
+              # Migrate only explicit old environment values for actually enabled,
+              # rendered DTR instances on the verified chart version.
+              versions = {str(dep.get("version", "")) for p in Path("charts").glob("*/Chart.yaml")
+                          for dep in ((yaml.safe_load(p.read_text()) or {}).get("dependencies") or [])
+                          if dep.get("name") == "digital-twin-registry"}
+              delta, expected = {}, {}
+              if versions != {"0.13.0"}:
+                  return delta, expected
+              get, put = context_module["get"], context_module["put"]
+              for path in sorted(dtr_ingresses(rendered)):
+                  label = ".".join(path)
+                  root = path + ("registry",)
+                  explicit = get(selected, root + ("ingress",))
+                  if not isinstance(explicit, dict) or "hosts" not in explicit:
+                      continue
+                  # A modern rules/urlPrefix setting deliberately supplied by the
+                  # operator takes precedence; normal safety validation still applies.
+                  if "rules" in explicit or "urlPrefix" in explicit:
+                      continue
+                  host = get(selected, root + ("host",))
+                  legacy = explicit["hosts"]
+                  if not isinstance(host, str) or not HOST.fullmatch(host):
+                      fail("DTR legacy ingress migration requires an explicit target hostname: " + label)
+                  if not isinstance(legacy, list) or not legacy:
+                      fail("DTR legacy ingress hosts must be a non-empty list: " + label)
+                  inherited = get(effective, root + ("ingress", "rules")) or []
+                  known_paths = {p.get("path") for rule in inherited
+                                 for p in (rule.get("http") or {}).get("paths", [])
+                                 if p.get("pathType") == "ImplementationSpecific"}
+                  rules, routes = [], set()
+                  for rule in legacy:
+                      if not isinstance(rule, dict) or set(rule) != {"host", "paths"} or rule["host"] != host:
+                          fail("DTR legacy ingress rule does not match the explicitly configured registry.host: " + label)
+                      if not isinstance(rule["paths"], list) or not rule["paths"]:
+                          fail("DTR legacy ingress rule has no paths: " + label)
+                      paths = []
+                      for item in rule["paths"]:
+                          if not isinstance(item, dict) or set(item) - {"path", "pathType"}:
+                              fail("DTR legacy ingress path requires a manual chart-specific migration: " + label)
+                          route = item.get("path")
+                          typ = item.get("pathType") or "ImplementationSpecific"
+                          if not isinstance(route, str) or not route.startswith("/") or typ not in {"Prefix", "Exact", "ImplementationSpecific"}:
+                              fail("DTR legacy ingress route is invalid: " + label)
+                          # Retain the proven bundle's regex-compatible pathType if
+                          # its exact route matches the old environment override.
+                          if typ == "Prefix" and route in known_paths and re.search(r"[()|*]", route):
+                              typ = "ImplementationSpecific"
+                          if (host, route, typ) in routes:
+                              fail("Duplicate DTR ingress path: " + label)
+                          paths.append({"path": route, "pathType": typ})
+                          routes.add((host, route, typ))
+                      rules.append({"host": host, "http": {"paths": paths}})
+                  put(delta, root + ("ingress", "urlPrefix"), "")
+                  put(delta, root + ("ingress", "rules"), rules)
+                  expected[path] = routes
+                  print("Prepared DTR 0.13.0 ingress rule from selected environment values: " + label)
+              return delta, expected
+
+
+          def verify_dtr_ingress(rendered, expected, mapping=None):
+              if not expected:
+                  return
+              ingresses = dtr_ingresses(rendered)
+              for path, routes in expected.items():
+                  doc = ingresses.get(path)
+                  wanted = {(mapping.get(h, h) if mapping else h, route, typ) for h, route, typ in routes}
+                  actual = {(rule.get("host"), item.get("path"), item.get("pathType"))
+                            for rule in ((doc or {}).get("spec") or {}).get("rules") or []
+                            for item in (rule.get("http") or {}).get("paths") or []}
+                  if not doc or actual != wanted:
+                      fail("Rendered DTR ingress host or path differs from the verified environment rules: " + ".".join(path))
+                  if (doc.get("spec") or {}).get("tls"):
+                      tls_hosts = {h for tls in doc["spec"]["tls"] for h in tls.get("hosts", [])}
+                      if tls_hosts != {h for h, _, _ in wanted}:
+                          fail("Rendered DTR TLS hosts do not match the verified ingress: " + ".".join(path))
 
 
           def host_pattern(hosts):
@@ -1771,7 +1874,6 @@ jobs:
               base_args = ["-n", namespace, "-f", str(values)]
               base_text = command(helm + [str(chart)] + base_args, "Baseline Helm render")
               baseline = manifests(base_text)
-              mapping = make_host_map(ingress_hosts(baseline, validate=True), namespace)
 
               # Read the real coalesced Helm values (including dependencies and
               # defaults), using a temporary local-only chart copy. The probe is
@@ -1793,6 +1895,22 @@ jobs:
 
               import runpy
               context_module = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "tx-connector-context.py"))
+              # Resolve the selected environment's DTR legacy ingress before
+              # applying the normal strict host isolation checks. Never accept
+              # a default .test hostname or change the checked-in values file.
+              selected = yaml.safe_load(values.read_text()) or {}
+              dtr_delta, dtr_expected = dtr_ingress_delta(selected, effective, base_text, context_module)
+              if dtr_delta:
+                  check_overlay_no_credentials(dtr_delta)
+                  with tempfile.TemporaryDirectory(prefix="tx-dtr-ingress-", dir=os.environ["RUNNER_TEMP"]) as folder:
+                      dtr_file = Path(folder) / "dtr.json"
+                      dtr_file.write_text(json.dumps(dtr_delta))
+                      dtr_file.chmod(0o600)
+                      base_text = command(helm + [str(chart)] + base_args + ["-f", str(dtr_file)], "DTR ingress migration render")
+                  verify_dtr_ingress(base_text, dtr_expected)
+                  context_module["merge"](effective, dtr_delta)
+                  baseline = manifests(base_text)
+              mapping = make_host_map(ingress_hosts(baseline, validate=True), namespace)
               previous_values = None
               if os.environ["OPERATION"] == "upgrade":
                   prior = json.loads(command(["kubectl", "--kubeconfig", os.environ["KA"], "-n", "argocd", "get", "application", app, "-o", "json"], "Read existing connector context IDs"))
@@ -1800,7 +1918,9 @@ jobs:
                       fail("Application identity changed during connector review.")
                   previous_values = (prior.get("spec", {}).get("source", {}).get("helm", {}).get("valuesObject") or {})
               identity_delta, context_expected, connector_versions = context_module["plan"](effective, base_text, previous_values)
-              overlay, changed = build_overlay(effective, mapping, namespace)
+              host_delta, changed = build_overlay(effective, mapping, namespace)
+              overlay = dtr_delta
+              context_module["merge"](overlay, host_delta)
               context_module["merge"](overlay, identity_delta)
               check_overlay_no_credentials(overlay)
               payload = json.dumps(overlay, ensure_ascii=False)
@@ -1813,6 +1933,7 @@ jobs:
               command(["helm", "lint", str(chart), "-f", str(values), "-f", str(overlay_path)], "Isolated Helm lint")
               final_text = command(helm + [str(chart)] + args, "Isolated Helm render")
               final = manifests(final_text)
+              verify_dtr_ingress(final_text, dtr_expected, mapping)
               proven_keys, proven_versions = context_module["verify"](final_text, context_expected, connector_versions)
               if os.environ.get("SCOPED_REVIEW_REQUIRED") == "true":
                   review_module = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "tx-component-review.py"))
