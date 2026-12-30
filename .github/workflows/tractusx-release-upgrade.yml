@@ -1,6 +1,6 @@
 name: Tractus-X release upgrade automation
 run-name: >-
-  ${{ inputs.target_release && format('Tractus-X upgrade to {0} · {1}', inputs.target_release, github.ref_name)
+  ${{ inputs.target_release && format('Tractus-X {0} · {1} · {2}', inputs.deploy_to, inputs.target_release, github.ref_name)
   || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
 
 # Upgrades this repository's Helm charts to a Tractus-X release with three Claude agents:
@@ -8,8 +8,9 @@ run-name: >-
 #   Security Reviewer (risks, read-only)
 # Claude Code is called directly (works on push, workflow_dispatch and act). Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
 # Runs only from an authorized branch. The agents commit and push nothing, deploy nothing; nothing is merged or opened as PR.
-# Optional last job (form field deploy_to = staging | prod): deploys the pushed result branch through the central Argo CD into
-# its own namespace (default release<YY>-<MM>, e.g. release26-09) on ARENA staging or prod - no agent in it.
+# Optional final job: deploy_to selects staging/prod install, upgrade or uninstall.
+# Install/upgrade use the published result; uninstall skips the agents and requires manual confirmation.
+# The explicit release namespace identifies the installation. No agent deploys or deletes resources.
 # Results: GitHub -> artifact `tractusx-upgrade-<release>` AND the branch upgrade/tractusx-<release> (new, or a new commit on top), pushed by
 #          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
 #          never writes to them: no push, no merge, no pull request.
@@ -20,21 +21,35 @@ on:
   workflow_dispatch:
     inputs:
       target_release:
-        description: 'Release to upgrade to, e.g. 26.09'
+        description: 'Target Tractus-X release (e.g. 26.09). For uninstall, enter the installed release.'
         required: true
+        type: string
       check_mode:
-        description: 'Versions always include skipped releases. full-path = also their known issues (recommended when skipping releases)'
+        description: 'Check mode (e.g. full-path includes skipped releases and their known issues).'
+        required: true
         type: choice
-        options: [target-only, full-path]
-        default: target-only
+        options: [full-path, target-only]
+        default: full-path
       deploy_to:
-        description: 'Deployment cluster (through Argo CD, after the result branch)'
+        description: 'Deployment cluster and action (e.g. prod-install, staging-upgrade).'
+        required: true
         type: choice
-        options: [none, staging, prod]
-        default: none
+        options: [prod-install, prod-upgrade, prod-uninstall, staging-install, staging-upgrade, staging-uninstall]
+        default: staging-install
       deploy_namespace:
-        description: 'Deployment namespace (created if missing). Empty = from the release, e.g. 26.09 -> release26-09'
+        description: 'Kubernetes release namespace (e.g. release26-09). For upgrade/uninstall, enter the existing namespace.'
+        required: true
+        type: string
+      deployment_mode:
+        description: 'isolated-install: new releases get independent ingress hostnames; upgrades retain their existing hostname mode.'
+        required: true
+        type: choice
+        options: [isolated-install]
+        default: isolated-install
+      confirm_uninstall:
+        description: 'UNINSTALL ONLY: type the exact cluster/namespace (e.g. prod/release26-09). Managed resources and data may be deleted.'
         required: false
+        type: string
   # Start from GitHub without the workflow being on the default branch: push any branch with a change to
   # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
   # Pushes that change only other files (charts, docs, other workflows) do not start it.
@@ -112,6 +127,8 @@ jobs:
       umbrella: ${{ steps.u.outputs.umbrella }}
       deploy_to: ${{ steps.req.outputs.deploy_to }}
       deploy_namespace: ${{ steps.r.outputs.deploy_namespace }}
+      deployment_mode: ${{ steps.req.outputs.deployment_mode }}
+      operation: ${{ steps.req.outputs.operation }}
     steps:
       - name: Guard — authorized source branch (read only; results never go back to it)
         env:
@@ -121,7 +138,59 @@ jobs:
           echo "Source branch: $SOURCE_BRANCH (authorized)"
       - uses: actions/checkout@v4
         if: ${{ !env.ACT }}
+      - name: Read the request (form inputs, or .act/upgrade_event.json on push)
+        id: req
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_RELEASE: ${{ inputs.target_release }}
+          IN_MODE: ${{ inputs.check_mode }}
+          IN_DEPLOY: ${{ inputs.deploy_to }}
+          IN_NS: ${{ inputs.deploy_namespace }}
+          IN_DEPLOYMENT_MODE: ${{ inputs.deployment_mode }}
+          IN_CONFIRM: ${{ inputs.confirm_uninstall }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          if [ "$EVENT" = push ]; then
+            F=.act/upgrade_event.json
+            jq -e '.inputs | type == "object"' "$F" >/dev/null || fail "$F missing or not valid JSON"
+            IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
+            IN_DEPLOY=$(jq -r '.inputs.deploy_to // empty' "$F"); IN_NS=$(jq -r '.inputs.deploy_namespace // empty' "$F")
+            IN_DEPLOYMENT_MODE=$(jq -r '.inputs.deployment_mode // empty' "$F")
+            IN_CONFIRM=""  # uninstall is never authorized by a committed JSON file
+          fi
+          [[ "$IN_RELEASE" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || fail "target_release must have format YY.MM (e.g. 26.09)"
+          IN_MODE=${IN_MODE:-full-path}
+          IN_DEPLOYMENT_MODE=${IN_DEPLOYMENT_MODE:-isolated-install}
+          [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || fail "check_mode must be target-only or full-path"
+          [ "$IN_DEPLOYMENT_MODE" = isolated-install ] || fail "deployment_mode must be isolated-install"
+          case "$IN_DEPLOY" in
+            staging-install|staging-upgrade|staging-uninstall|prod-install|prod-upgrade|prod-uninstall)
+              TARGET=${IN_DEPLOY%-*}; OPERATION=${IN_DEPLOY#*-} ;;
+            none|"")
+              [ "$EVENT" = push ] || fail "Select one of the six deployment actions"
+              TARGET=none; OPERATION=plan-only ;;
+            staging|prod) fail "deploy_to now requires an explicit action (e.g. ${IN_DEPLOY}-install or ${IN_DEPLOY}-upgrade); update .act/upgrade_event.json" ;;
+            *) fail "Unknown deployment action" ;;
+          esac
+          if [ "$OPERATION" != plan-only ]; then
+            [[ "$IN_NS" =~ ^release[0-9]{2}-[0-9]{2}$ ]] || fail "deploy_namespace must be explicit, e.g. release26-09"
+          else
+            IN_NS=${IN_NS:-release${IN_RELEASE/./-}}
+            [[ "$IN_NS" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || fail "Invalid namespace"
+          fi
+          if [ "$OPERATION" = install ]; then
+            [ "$IN_NS" = "release${IN_RELEASE/./-}" ] || fail "Install requires the target release namespace"
+          fi
+          if [ "$OPERATION" = uninstall ]; then
+            [ "$EVENT" = workflow_dispatch ] || fail "Uninstall requires manual workflow_dispatch; push and local event files cannot authorize deletion"
+            [ "${IN_CONFIRM:-}" = "$TARGET/$IN_NS" ] || fail "Uninstall confirmation must exactly match $TARGET/$IN_NS"
+          fi
+          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=true"; echo "baseline_release=auto"
+            echo "deploy_to=$TARGET"; echo "deploy_namespace=$IN_NS"; echo "deployment_mode=$IN_DEPLOYMENT_MODE"; echo "operation=$OPERATION"; } >> "$GITHUB_OUTPUT"
+          echo "request ($EVENT): release=$IN_RELEASE check=$IN_MODE cluster=$TARGET action=$OPERATION namespace=$IN_NS"
       - name: Guard — agent files and tools present
+        if: ${{ steps.req.outputs.operation != 'uninstall' }}
         run: |
           missing=""
           for f in .claude/agents/00-shared-rules.md .claude/agents/01-release-planner.md .claude/agents/02-chart-updater.md \
@@ -131,6 +200,7 @@ jobs:
           [ -z "$missing" ] || { echo "::error::Missing files:$missing"; exit 1; }
           echo "4 agent files + 3 tools present (OK)"
       - name: Guard — no uncommitted chart changes
+        if: ${{ steps.req.outputs.operation != 'uninstall' }}
         run: |
           dirty=$(git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' \
                   | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(release-)?upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
@@ -147,49 +217,33 @@ jobs:
           [ -n "$U" ] || { echo "::error::Could not find the umbrella chart — set UMBRELLA_CHART"; exit 1; }
           echo "umbrella=$U" >> "$GITHUB_OUTPUT"; echo "Umbrella chart: $U"
       - uses: actions/setup-node@v4
+        if: ${{ steps.req.outputs.operation != 'uninstall' }}
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: azure/setup-helm@v4
+        if: ${{ steps.req.outputs.operation != 'uninstall' }}
         with:
           version: ${{ env.HELM_VERSION }}
       - name: Install Claude Code
+        if: ${{ steps.req.outputs.operation != 'uninstall' }}
         run: |
           npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
           echo "node $(node --version) · $(helm version --short) · claude $(claude --version 2>/dev/null | head -1)"
-      - name: Read the request (form inputs, or .act/upgrade_event.json on push)
-        id: req
-        env:
-          EVENT: ${{ github.event_name }}
-          IN_RELEASE: ${{ inputs.target_release }}
-          IN_MODE: ${{ inputs.check_mode }}
-          IN_DEPLOY: ${{ inputs.deploy_to }}
-          IN_NS: ${{ inputs.deploy_namespace }}
-        run: |
-          if [ "$EVENT" = "push" ]; then
-            F=.act/upgrade_event.json
-            jq -e . "$F" >/dev/null || { echo "::error::$F missing or not valid JSON"; exit 1; }
-            IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
-            IN_DEPLOY=$(jq -r '.inputs.deploy_to // empty' "$F"); IN_NS=$(jq -r '.inputs.deploy_namespace // empty' "$F")
-          fi
-          # new release components with a Helm chart are always added, switched off (enabled: false)
-          IN_NEW=true
-          # the current release of this repo is always read from the README badge (auto)
-          IN_BASE=auto
-          IN_MODE=${IN_MODE:-target-only}; IN_DEPLOY=${IN_DEPLOY:-none}
-          [[ "$IN_DEPLOY" =~ ^(none|staging|prod)$ ]] || { echo "::error::DEPLOY_TO must be none, staging or prod"; exit 1; }
-          [ -z "$IN_NS" ] || [[ "$IN_NS" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || { echo "::error::deploy namespace '$IN_NS' is not a valid Kubernetes name (lowercase letters, digits, '-')"; exit 1; }
-          [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || { echo "::error::CHECK_MODE must be target-only or full-path"; exit 1; }
-          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=$IN_NEW"; echo "baseline_release=$IN_BASE"
-            echo "deploy_to=$IN_DEPLOY"; echo "deploy_namespace=$IN_NS"; } >> "$GITHUB_OUTPUT"
-          echo "request ($EVENT): release=$IN_RELEASE mode=$IN_MODE new-components=$IN_NEW baseline=$IN_BASE deploy=$IN_DEPLOY${IN_NS:+ namespace=$IN_NS}"
       - name: Check the release exists
         id: r
         env:
           REL: ${{ steps.req.outputs.target_release }}
           NS_IN: ${{ steps.req.outputs.deploy_namespace }}
+          OPERATION: ${{ steps.req.outputs.operation }}
         run: |
           [[ "$REL" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "::error::target_release must look like 26.09 (got '$REL')"; exit 1; }
           URL="$CHANGELOG_URL/release-${REL/./-}/"
+          if [ "$OPERATION" = uninstall ]; then
+            # No release fetch, agents or result branch are needed to uninstall an existing release.
+            echo "release=$REL" >> "$GITHUB_OUTPUT"; echo "url=$URL" >> "$GITHUB_OUTPUT"
+            echo "deploy_namespace=$NS_IN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           CODE=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors --connect-timeout 20 "$URL" || true)
           case "$CODE" in
             200) ;;
@@ -204,6 +258,7 @@ jobs:
   planner:
     name: "Agent 1 · Release Planner · plan"
     needs: prepare
+    if: ${{ needs.prepare.outputs.operation != 'uninstall' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -614,16 +669,23 @@ jobs:
 
   # ===================================================================== 7. optional: deploy the result branch through Argo CD (no agent)
   deploy:
-    name: "Deploy and Test"
+    name: "Deploy, Test or Uninstall"
     needs: [prepare, final, publish]
-    if: ${{ needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none' }}
+    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.operation == 'uninstall' || (needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # GitHub environment: secrets and required reviewers, if configured
+    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # Existing secrets and reviewers, if configured
+    concurrency:
+      group: tractusx-release-cluster-${{ needs.prepare.outputs.deploy_to }}
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
       TARGET: ${{ needs.prepare.outputs.deploy_to }}
+      REQUESTED_DEPLOY_MODE: ${{ needs.prepare.outputs.deployment_mode }}
+      OPERATION: ${{ needs.prepare.outputs.operation }}
+      CONFIRM_UNINSTALL: ${{ inputs.confirm_uninstall }}
+      EVENT: ${{ github.event_name }}
       RELEASE: ${{ needs.prepare.outputs.release }}
       RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
       NAMESPACE: ${{ needs.prepare.outputs.deploy_namespace }}
@@ -639,18 +701,26 @@ jobs:
           set -euo pipefail
           case "$TARGET" in staging) PRUNE=true ;; prod) PRUNE=false ;; *) echo "::error::Invalid deployment target"; exit 1 ;; esac
           case "$NAMESPACE" in argocd|kube-system|kube-public|kube-node-lease|default) echo "::error::Refusing to deploy into a protected namespace"; exit 1 ;; esac
+          [[ "$OPERATION" =~ ^(install|upgrade|uninstall)$ ]] || { echo "::error::No deployment action selected"; exit 1; }
+          [[ "$NAMESPACE" =~ ^release[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::Invalid release namespace"; exit 1; }
+          if [ "$OPERATION" = install ]; then
+            PRUNE=false
+            [ "$REQUESTED_DEPLOY_MODE" = isolated-install ] && [ "$NAMESPACE" = "release${RELEASE/./-}" ] || { echo "::error::Fresh install requires the target release namespace and isolated-install mode"; exit 1; }
+          elif [ "$OPERATION" = uninstall ]; then
+            [ "$EVENT" = workflow_dispatch ] && [ "$CONFIRM_UNINSTALL" = "$TARGET/$NAMESPACE" ] || { echo "::error::Uninstall requires exact manual confirmation"; exit 1; }
+          fi
           {
             echo "PRUNE=$PRUNE"
             echo "VALUES=values-$TARGET.yaml"
             echo "PULL_SECRET_NAME=harbor-creds"
           } >> "$GITHUB_ENV"
       - name: Check out the result branch
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RESULT_BRANCH }}
       - uses: azure/setup-helm@v4
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         with:
           version: ${{ env.HELM_VERSION }}
       - name: Install kubectl, yq, vault
@@ -678,6 +748,8 @@ jobs:
           from pathlib import Path
 
           target = os.environ["TARGET"]
+          operation = os.environ["OPERATION"]
+          release = os.environ["RELEASE"].replace(".", "-")
           namespace = os.environ["NAMESPACE"]
           repo = os.environ["PROJECT_URL"] + ".git"
           chart = os.environ["CHART_PATH"]
@@ -854,40 +926,575 @@ jobs:
           new_name = "tx-umbrella-" + target + "-" + namespace
           if len(new_name) > 253:
               fail("Generated Argo CD application name is too long.")
-          matching = [a for a in apps if same_destination(a) and same_source(a)
+          # An explicit install never upgrades an existing application, and an
+          # explicit upgrade/uninstall never creates or adopts an application.
+          destination_apps = [a for a in apps if same_destination(a)]
+          matching = [a for a in destination_apps if same_source(a)
                       and a["metadata"]["name"] in {legacy, new_name}
                       and a["metadata"].get("labels", {}).get("tractusx.arena2036.de/release")]
-          if len(matching) > 1:
-              fail("More than one existing release application matches this namespace.")
           allowed = [p for p in projects if project_allows(p)]
-          if matching:
+          isolated = operation == "install"
+          app_uid = ""
+          previous_release = ""
+          if operation in {"upgrade", "uninstall"}:
+              if len(matching) != 1 or len(destination_apps) != 1:
+                  fail("The selected namespace must belong to exactly one existing release application from this workflow.")
               existing = matching[0]
-              app = existing["metadata"]["name"]
+              meta = existing["metadata"]
+              labels = meta.get("labels") or {}
+              if (labels.get("app.kubernetes.io/managed-by") != "github-actions"
+                      or labels.get("app.kubernetes.io/name") != "tx-umbrella"
+                      or labels.get("app.kubernetes.io/component") != target
+                      or meta.get("ownerReferences") or meta.get("deletionTimestamp")):
+                  fail("Existing Application is not an independently managed release of this workflow.")
+              previous_release = labels.get("tractusx.arena2036.de/release", "")
+              if not re.fullmatch(r"[0-9]{2}-[0-9]{2}", previous_release):
+                  fail("Existing Application release label is invalid.")
+              if operation == "uninstall" and previous_release != release:
+                  fail("Uninstall target_release does not match the installed Application release label.")
+              if operation == "upgrade" and previous_release > release:
+                  fail("Refusing an implicit downgrade. Select the installed release or a newer release.")
+              isolated = labels.get("tractusx.arena2036.de/isolated-hosts") == "true"
+              app = meta["name"]
+              app_uid = meta.get("uid", "")
+              if not app_uid:
+                  fail("Existing Application UID cannot be verified.")
               project_name = existing["spec"]["project"]
-              if not any(p["metadata"]["name"] == project_name for p in allowed):
+              if operation == "upgrade" and not any(p["metadata"]["name"] == project_name for p in allowed):
                   fail("The existing Argo CD project does not allow this repository and destination.")
               relname = (existing["spec"]["source"].get("helm") or {}).get("releaseName") or app
-              mode = "upgrade"
-          else:
-              if any(same_destination(a) for a in apps):
-                  fail("The requested namespace already belongs to another Argo CD application.")
+              mode = operation
+          elif operation == "install":
+              if destination_apps:
+                  fail("The requested namespace already belongs to an Argo CD application. Use upgrade for an existing release.")
               if any(a["metadata"]["name"] == new_name for a in apps):
                   fail("The new release application name is already in use.")
               if len(allowed) != 1:
                   fail("Expected exactly one Argo CD project that permits this repository, cluster and namespace; found " + str(len(allowed)) + ".")
               app, project_name, relname, mode = new_name, allowed[0]["metadata"]["name"], "federated", "install"
+          else:
+              fail("Unknown deployment action.")
+          if isolated and not re.fullmatch(r"release[0-9]{2}-[0-9]{2}", namespace):
+              fail("Isolated hostnames require a releaseYY-MM namespace.")
           for name in (destination, project_name, app, relname):
               if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", name):
                   fail("Discovered an invalid Argo CD or Helm name.")
           with open(os.environ["GITHUB_ENV"], "a") as out:
               for key, value in {"KT":str(kt), "KA":str(ka), "DESTINATION":destination,
                                  "ARGO_PROJECT":project_name, "APP":app, "RELNAME":relname,
-                                 "DEPLOY_MODE":mode}.items():
+                                 "DEPLOY_MODE":mode, "ISOLATED_HOSTS":"true" if isolated else "false",
+                                 "APP_UID":app_uid, "APP_PREVIOUS_RELEASE":previous_release,
+                                 "TARGET_SERVER":server, "ARGO_SERVER":argo_server}.items():
                   out.write(f"{key}={value}\n")
           print(f"Verified {target}: {mode} application {app}; project {project_name}; cluster {destination}; namespace {namespace}")
           PY_DISCOVERY
+      - name: Uninstall only the verified release application
+        if: ${{ !env.ACT && env.OPERATION == 'uninstall' }}
+        run: |
+          set -euo pipefail
+          # No Helm uninstall, namespace deletion, secret deletion, or agent tools.
+          # Argo CD handles only its own resources via its existing foreground finalizer.
+          python3 - <<'PY_UNINSTALL'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from pathlib import Path
+
+          def fail(message):
+              raise SystemExit("::error::" + message)
+
+          def kube(config, *args, body=None):
+              # Do not log manifests, credentials or command output on errors.
+              p = subprocess.run(["kubectl", "--kubeconfig", config, "--request-timeout=30s", *args],
+                                 input=body, capture_output=True, text=True, timeout=40)
+              if p.returncode:
+                  fail("Kubernetes request failed (" + args[0] + "). Inspect the selected application before retrying; no force deletion is used.")
+              return p.stdout
+
+          def main():
+              target, namespace, app = (os.environ[k] for k in ("TARGET", "NAMESPACE", "APP"))
+              ka, kt = os.environ["KA"], os.environ["KT"]
+              release = os.environ["RELEASE"].replace(".", "-")
+              if (os.environ.get("EVENT") != "workflow_dispatch" or os.environ.get("OPERATION") != "uninstall"
+                      or os.environ.get("CONFIRM_UNINSTALL") != target + "/" + namespace
+                      or target not in {"staging", "prod"} or not re.fullmatch(r"release[0-9]{2}-[0-9]{2}", namespace)
+                      or not re.fullmatch(r"[0-9]{2}-[0-9]{2}", release)
+                      or app not in {"tx-umbrella-" + namespace, "tx-umbrella-" + target + "-" + namespace}):
+                  fail("Uninstall authorization or release identity is invalid.")
+              def destination_matches(other):
+                  dest = (other.get("spec") or {}).get("destination") or {}
+                  return (dest.get("name") == os.environ["DESTINATION"] or
+                          str(dest.get("server", "")).rstrip("/") in {os.environ["TARGET_SERVER"], os.environ["ARGO_SERVER"]})
+
+              apps = json.loads(kube(ka, "-n", "argocd", "get", "applications", "-o", "json"))["items"]
+              selected = [a for a in apps if a.get("metadata", {}).get("name") == app]
+              if len(selected) != 1:
+                  fail("The selected Application does not exist exactly once.")
+              obj = selected[0]
+              meta, spec, status = obj.get("metadata", {}), obj.get("spec", {}), obj.get("status", {})
+              labels, source = meta.get("labels", {}), spec.get("source", {})
+              uid, rv = meta.get("uid"), meta.get("resourceVersion")
+              if (not uid or uid != os.environ["APP_UID"] or not rv or meta.get("deletionTimestamp")
+                      or meta.get("ownerReferences") or spec.get("sources") or not destination_matches(obj)
+                      or spec.get("destination", {}).get("namespace") != namespace
+                      or str(source.get("repoURL", "")).rstrip("/").removesuffix(".git") != os.environ["PROJECT_URL"].rstrip("/").removesuffix(".git")
+                      or source.get("path") != os.environ["CHART_PATH"] or spec.get("project") != os.environ["ARGO_PROJECT"]
+                      or labels.get("app.kubernetes.io/managed-by") != "github-actions"
+                      or labels.get("app.kubernetes.io/name") != "tx-umbrella"
+                      or labels.get("app.kubernetes.io/component") != target
+                      or labels.get("tractusx.arena2036.de/release") != release):
+                  fail("Application ownership, release or destination changed. No deletion performed.")
+              if meta.get("finalizers") != ["resources-finalizer.argocd.argoproj.io"]:
+                  fail("Expected the existing foreground Argo CD resource finalizer; review deletion manually.")
+              if obj.get("operation") or (status.get("operationState") or {}).get("phase") in {"Running", "Terminating"}:
+                  fail("An Application operation is in progress. Wait before uninstalling.")
+              if any(c.get("type") in {"SharedResourceWarning", "ComparisonError", "InvalidSpecError", "UnknownError"}
+                     for c in status.get("conditions") or []):
+                  fail("Application has shared resources or an unresolved comparison error. Review manually.")
+              resources = status.get("resources") or []
+              if not resources:
+                  fail("Argo CD did not report a managed resource inventory. Review manually before deleting.")
+              def key(r):
+                  return (r.get("group", ""), r.get("kind", ""), r.get("namespace", ""), r.get("name", ""))
+              owned = {key(r) for r in resources}
+              for other in apps:
+                  if other.get("metadata", {}).get("name") == app or not destination_matches(other):
+                      continue
+                  if (other.get("spec", {}).get("destination", {}).get("namespace") == namespace
+                          or owned.intersection(key(r) for r in other.get("status", {}).get("resources") or [])):
+                      fail("Another Application claims the namespace or a managed resource. No deletion performed.")
+              # Never remove a namespace or a cluster-wide/shared object through this workflow.
+              for group, kind, ns, name in sorted(owned):
+                  if (ns != namespace or kind in {"Namespace", "Application", "ApplicationSet", "AppProject"}
+                          or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", kind) or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", name)
+                          or (group and not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", group))):
+                      fail("Cluster-wide or out-of-namespace resource requires manual review: " + kind + "/" + name)
+                  identifier = kind.lower() + ("." + group if group else "")
+                  live = kube(kt, "-n", namespace, "get", identifier, name, "--ignore-not-found", "-o", "json")
+                  if not live.strip():
+                      continue
+                  metadata = json.loads(live).get("metadata") or {}
+                  if metadata.get("namespace") != namespace:
+                      fail("A live resource is outside the release namespace: " + kind + "/" + name)
+                  tracking = (metadata.get("annotations") or {}).get("argocd.argoproj.io/tracking-id", "")
+                  instance = (metadata.get("labels") or {}).get("app.kubernetes.io/instance", "")
+                  expected = app + ":" + group + "/" + kind + ":" + namespace + "/" + name
+                  if (tracking and tracking != expected) or (not tracking and instance != app):
+                      fail("Cannot prove ownership of live resource " + kind + "/" + name + "; review manually.")
+              # Explicit typed confirmation covers deletion of managed resources,
+              # potentially including managed PVCs. The namespace is not deleted.
+              print(f"Verified uninstall: {target}/{namespace}, release {release}, application {app}; {len(owned)} resource references checked.")
+              route = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/" + app
+              options = {"apiVersion":"v1", "kind":"DeleteOptions", "preconditions":{"uid":uid,"resourceVersion":rv}, "propagationPolicy":"Foreground"}
+              # Kubernetes preconditions reject concurrent Application replacement or changes.
+              kube(ka, "delete", "--raw", route, "-f", "-", body=json.dumps(options))
+              deadline = time.monotonic() + 1200
+              while time.monotonic() < deadline:
+                  remaining = kube(ka, "-n", "argocd", "get", "application", app, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}").strip()
+                  if not remaining:
+                      with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as out:
+                          out.write(f"## Uninstalled {target}/{namespace}\n\nArgo CD application `{app}` removed. Namespace and unmanaged resources were not explicitly deleted. Managed data may have been deleted.\n")
+                      print("Argo CD Application removed; no explicit namespace deletion was requested.")
+                      return
+                  if remaining != uid:
+                      fail("The Application name was reused during deletion. Inspect manually.")
+                  time.sleep(10)
+              fail("Argo CD deletion did not finish in 20 minutes. Inspect the Application and its finalizer; do not force delete.")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+                  fail("Uninstall could not finish safely. Inspect the selected Application before retrying.")
+          PY_UNINSTALL
+      - name: Verify the release is ready and pin the validated revision
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          # Never make an unresolved isolated release or production upgrade live.
+          if [ "$TARGET" = prod ] || [ "$ISOLATED_HOSTS" = true ]; then
+            D="docs/upgrade/$RELEASE/status.json"
+            [ -f "$D" ] && jq -e '.status == "COMPLETE"' "$D" >/dev/null \
+              || { echo "::error::Production or isolated deployment requires COMPLETE upgrade status. Review CHECKS.md for blockers before retrying."; exit 1; }
+          fi
+          # Pin to the checked-out, validated commit instead of allowing an
+          # automatic sync from a moving result branch after the checks.
+          echo "DEPLOY_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS == 'true' }}
+        with:
+          python-version: '3.12'
+      - name: Build and verify release-specific environment hostnames
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS == 'true' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -f "$CHART_PATH/$VALUES" ] || { echo "::error::Target values file is missing"; exit 1; }
+          for c in $(ls -d charts/*/ | sed 's#/$##'); do [ "$c" = "$CHART_PATH" ] || helm dependency build "$c" >/dev/null 2>&1 || true; done
+          helm dependency build "$CHART_PATH"
+          python3 -m pip install --quiet PyYAML==6.0.2
+          python3 - <<'PY_ISOLATE'
+          import base64
+          import json
+          import os
+          import re
+          import shutil
+          import socket
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          import yaml
+
+
+          def fail(message):
+              raise SystemExit("::error::" + message)
+
+
+          DOMAIN = os.environ["TARGET"] + ".arena2036-x.de"
+          RELEASE_NS = re.compile(r"release[0-9]{2}-[0-9]{2}")
+          HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\." + re.escape(DOMAIN))
+          SENSITIVE_KEY = re.compile(r"(password|passwd|passphrase|clientsecret|apikey|accesstoken|authtoken|bearertoken|vaulttoken|priv(?:ate)?key|credential|secretvalue|^secret$|^token$)", re.I)
+          SENSITIVE_TEXT = re.compile(r"(?i)(?:password|passwd|client[_-]?secret|api[_-]?key|access[_-]?token|vault[_-]?token)\s*[:=]\s*[^\s,;]+|-----BEGIN [A-Z ]*PRIVATE KEY-----|https?://[^/\s:@]+:[^/\s@]+@")
+
+
+          def command(args, purpose, timeout=180):
+              # Helm output can contain rendered Secrets; keep stdout/stderr private.
+              try:
+                  proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+              except subprocess.TimeoutExpired:
+                  fail(purpose + " timed out.")
+              if proc.returncode:
+                  fail(purpose + " failed. No deployment was performed by this step; inspect the chart or read permissions locally.")
+              return proc.stdout
+
+
+          def manifests(data):
+              docs = []
+              for doc in yaml.safe_load_all(data):
+                  if not doc:
+                      continue
+                  if not isinstance(doc, dict):
+                      fail("Unexpected non-object in rendered Kubernetes manifests.")
+                  if doc.get("kind") == "List":
+                      docs.extend(doc.get("items") or [])
+                  else:
+                      docs.append(doc)
+              return docs
+
+
+          def identity(doc):
+              return str(doc.get("kind", "?")) + "/" + str((doc.get("metadata") or {}).get("name", "?"))
+
+
+          def ingress_hosts(docs, validate=False):
+              hosts = set()
+              for doc in docs:
+                  if doc.get("kind") != "Ingress":
+                      continue
+                  spec = doc.get("spec") or {}
+                  if validate and (spec.get("defaultBackend") or spec.get("backend")):
+                      fail("Catch-all/default Ingress backend is not allowed in an isolated install: " + identity(doc))
+                  rules = spec.get("rules") or []
+                  if validate and not rules:
+                      fail("Ingress without explicit host rules: " + identity(doc))
+                  for rule in rules:
+                      host = str(rule.get("host") or "").lower()
+                      if validate and not HOST.fullmatch(host):
+                          fail("An Ingress has a wildcard, missing or host outside the target environment: " + identity(doc))
+                      if host:
+                          hosts.add(host)
+              return hosts
+
+
+          def host_pattern(hosts):
+              if not hosts:
+                  return None
+              return re.compile(r"(?<![A-Za-z0-9_.-])(?:" + "|".join(re.escape(h) for h in sorted(hosts, key=len, reverse=True))
+                                + r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", re.I)
+
+
+          def make_host_map(hosts, namespace):
+              if not RELEASE_NS.fullmatch(namespace):
+                  fail("Isolated installation requires a releaseYY-MM namespace.")
+              suffix = "-" + namespace.removeprefix("release").replace("-", "")
+              mapping = {}
+              for host in sorted(hosts):
+                  label = host.split(".", 1)[0]
+                  if not label.endswith(suffix):
+                      label += suffix
+                  new = label + "." + DOMAIN
+                  if not HOST.fullmatch(new):
+                      fail("The release-specific DNS label would exceed DNS limits: " + host)
+                  mapping[host] = new
+              if not mapping or len(set(mapping.values())) != len(mapping):
+                  fail("No unique isolated Ingress hosts could be generated.")
+              return mapping
+
+
+          def build_overlay(effective, mapping, namespace):
+              pattern = host_pattern({k for k, v in mapping.items() if k != v})
+              service_ns = re.compile(r"(?<=\.)release[0-9]{2}-[0-9]{2}(?=\.svc(?:\.|[^a-zA-Z0-9-]|$))")
+              changes = 0
+
+              def rewrite(node, path=()):
+                  nonlocal changes
+                  if isinstance(node, dict):
+                      full, delta = {}, {}
+                      for key, value in node.items():
+                          if isinstance(key, str) and pattern and pattern.search(key):
+                              fail("An old target hostname is used as a Helm mapping key. A chart-specific override is required.")
+                          new, diff, changed = rewrite(value, path + (str(key),))
+                          full[key] = new
+                          if changed:
+                              delta[key] = diff
+                      return full, delta, bool(delta)
+                  if isinstance(node, list):
+                      changed = False
+                      full = []
+                      for index, value in enumerate(node):
+                          new, _, item_changed = rewrite(value, path + (str(index),))
+                          full.append(new)
+                          changed |= item_changed
+                      # Helm replaces lists, not individual elements. Keep every item.
+                      return full, full, changed
+                  if not isinstance(node, str):
+                      return node, node, False
+                  new = pattern.sub(lambda m: mapping[m.group(0).lower()], node) if pattern else node
+                  if path and path[-1].lower() == "namespace" and RELEASE_NS.fullmatch(new):
+                      new = namespace
+                  new = service_ns.sub(namespace, new)
+                  if new != node:
+                      changes += 1
+                  return new, new, new != node
+
+              _, overlay, _ = rewrite(effective)
+              return overlay, changes
+
+
+          def check_overlay_no_credentials(node, path=()):
+              # An Argo CD valuesObject is visible to application readers. Do not
+              # duplicate an inline credential into it just to rewrite a list.
+              if isinstance(node, dict):
+                  env_name = node.get("name")
+                  if isinstance(env_name, str) and SENSITIVE_KEY.search(env_name.replace("_", "").replace("-", "")):
+                      if isinstance(node.get("value"), str) and node["value"]:
+                          fail("An affected Helm list contains an inline credential; configure a secret reference before isolated deployment.")
+                  for key, value in node.items():
+                      normalized = re.sub(r"[^a-zA-Z0-9]", "", str(key))
+                      if (isinstance(value, str) and value and SENSITIVE_KEY.search(normalized)
+                              and not normalized.lower().endswith(("name", "ref", "path"))):
+                          fail("The generated overlay would copy an inline credential. Use an existing Secret reference instead.")
+                      check_overlay_no_credentials(value, path + (str(key),))
+              elif isinstance(node, list):
+                  for index, value in enumerate(node):
+                      check_overlay_no_credentials(value, path + (str(index),))
+              elif isinstance(node, str) and SENSITIVE_TEXT.search(node):
+                  fail("The generated overlay may contain credential material; refusing to publish it in Argo CD.")
+
+
+          def scalar_strings(node):
+              if isinstance(node, dict):
+                  for k, v in node.items():
+                      if isinstance(k, str):
+                          yield k
+                      yield from scalar_strings(v)
+              elif isinstance(node, list):
+                  for v in node:
+                      yield from scalar_strings(v)
+              elif isinstance(node, str):
+                  yield node
+
+
+          def host_matches(a, b):
+              # Existing wildcard ingress may overlap the proposed exact hostname.
+              if a == b:
+                  return True
+              if a.startswith("*."):
+                  return b.count(".") == a.count(".") and b.endswith(a[1:])
+              if b.startswith("*."):
+                  return host_matches(b, a)
+              return False
+
+
+          def validate_rendered(docs, mapping, namespace, existing_ingresses):
+              desired = set(mapping.values())
+              actual = ingress_hosts(docs, validate=True)
+              if actual != desired:
+                  missing = sorted(desired - actual)
+                  unexpected = sorted(actual - desired)
+                  fail("Rendered host isolation mismatch. Missing: " + ", ".join(missing) + "; unexpected: " + ", ".join(unexpected)
+                       + ". Some chart hostnames may be hardcoded or computed outside the values; fix them before deploying.")
+              foreign_release_hosts = set()
+              for doc in existing_ingresses:
+                  ns = (doc.get("metadata") or {}).get("namespace")
+                  if ns == namespace:
+                      continue
+                  other_hosts = ingress_hosts([doc])
+                  for old in other_hosts:
+                      for new in actual:
+                          if host_matches(old, new):
+                              fail("New Ingress host " + new + " overlaps " + old + " in namespace " + str(ns))
+                  if ns and RELEASE_NS.fullmatch(ns):
+                      foreign_release_hosts.update(other_hosts)
+              stale = (set(mapping) - desired) | {h for h in foreign_release_hosts if not h.startswith("*.")}
+              old_pat = host_pattern(stale)
+              other_ns = re.compile(r"(?<![a-zA-Z0-9-])release[0-9]{2}-[0-9]{2}(?![a-zA-Z0-9-])")
+              for doc in docs:
+                  meta = doc.get("metadata") or {}
+                  resource_ns = meta.get("namespace")
+                  if resource_ns and resource_ns != namespace:
+                      fail("Rendered resource targets another namespace: " + identity(doc))
+                  if doc.get("kind") == "Namespace" and meta.get("name") != namespace:
+                      fail("Rendered Namespace targets an existing/different installation: " + identity(doc))
+                  if doc.get("kind") == "PersistentVolume":
+                      fail("A static PersistentVolume must not be created by an isolated release: " + identity(doc))
+                  if doc.get("kind") == "PersistentVolumeClaim":
+                      spec = doc.get("spec") or {}
+                      if any(spec.get(k) for k in ("volumeName", "selector", "dataSource", "dataSourceRef")):
+                          fail("A rendered PVC references existing or restored data: " + identity(doc))
+                  if doc.get("kind") == "Ingress":
+                      for entry in (doc.get("spec") or {}).get("tls") or []:
+                          for host in entry.get("hosts") or []:
+                              if host not in desired and host != "*." + DOMAIN:
+                                  fail("An Ingress TLS host does not match the new release: " + identity(doc))
+                  strings = list(scalar_strings(doc))
+                  # Also inspect textual data in Kubernetes Secret manifests without
+                  # printing decoded contents or keeping them in the generated overlay.
+                  if doc.get("kind") == "Secret":
+                      for value in (doc.get("data") or {}).values():
+                          if isinstance(value, str):
+                              try:
+                                  strings.append(base64.b64decode(value, validate=True).decode("utf-8"))
+                              except (ValueError, UnicodeDecodeError):
+                                  pass
+                  for value in strings:
+                      if old_pat and old_pat.search(value):
+                          fail("Reference to an older release's target hostname remains in " + identity(doc))
+                      if any(m.group() != namespace for m in other_ns.finditer(value)):
+                          fail("Reference to a different release namespace remains in " + identity(doc))
+
+
+          def verify_cluster_scope(docs, kt, namespace, app):
+              # Argo CD must not adopt cluster-wide resources from release25-09.
+              # Restrict new cluster-scoped objects to isolated RBAC; shared CRDs
+              # and other infrastructure must be installed separately.
+              cache = {}
+              for doc in docs:
+                  api_version, kind = doc.get("apiVersion"), doc.get("kind")
+                  name = (doc.get("metadata") or {}).get("name")
+                  if not api_version or not kind or not name:
+                      fail("Rendered resource is missing apiVersion, kind or name.")
+                  if api_version not in cache:
+                      path = "/api/" + api_version if "/" not in api_version else "/apis/" + api_version
+                      data = command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get", "--raw", path],
+                                     "Kubernetes API discovery for " + api_version, 30)
+                      cache[api_version] = json.loads(data).get("resources", [])
+                  matches = [r for r in cache[api_version] if r.get("kind") == kind and "/" not in r.get("name", "")]
+                  if len(matches) != 1:
+                      fail("Cannot verify resource scope for " + identity(doc) + "; install the required cluster prerequisites first.")
+                  resource = matches[0]
+                  if resource.get("namespaced"):
+                      continue
+                  if kind == "Namespace" and name == namespace:
+                      continue
+                  if kind not in {"ClusterRole", "ClusterRoleBinding"}:
+                      fail("Isolated chart renders shared cluster-level resource " + identity(doc) + "; keep cluster infrastructure separate.")
+                  if kind == "ClusterRoleBinding":
+                      for subject in doc.get("subjects") or []:
+                          if subject.get("kind") != "ServiceAccount" or subject.get("namespace") != namespace:
+                              fail("ClusterRoleBinding has a subject outside the new namespace: " + identity(doc))
+                  group = api_version.rsplit("/", 1)[0] if "/" in api_version else ""
+                  identifier = resource["name"] + ("." + group if group else "")
+                  result = command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get",
+                                    identifier, name, "--ignore-not-found", "-o", "json"],
+                                   "Check cluster-wide resource " + identity(doc), 30)
+                  if result.strip():
+                      meta = json.loads(result).get("metadata") or {}
+                      tracking = (meta.get("annotations") or {}).get("argocd.argoproj.io/tracking-id", "")
+                      # Only an exact Argo CD tracking owner may reuse the resource.
+                      if not tracking.startswith(app + ":"):
+                          fail("Cluster-level resource already exists outside the new application: " + identity(doc))
+
+
+          def check_dns(mapping):
+              for old, new in sorted(mapping.items()):
+                  try:
+                      old_ips = {i[4][0] for i in socket.getaddrinfo(old, 443, type=socket.SOCK_STREAM)}
+                      new_ips = {i[4][0] for i in socket.getaddrinfo(new, 443, type=socket.SOCK_STREAM)}
+                  except OSError:
+                      fail("DNS resolution missing for " + new + " or its original target endpoint " + old
+                           + ". Configure the release DNS records or wildcard DNS before retrying.")
+                  if not old_ips.intersection(new_ips):
+                      fail("DNS for " + new + " does not resolve to the existing target ingress address. Verify routing before retrying.")
+
+
+          def main():
+              namespace = os.environ["NAMESPACE"]
+              chart = Path(os.environ["CHART_PATH"]).resolve()
+              values = chart / os.environ["VALUES"]
+              relname = os.environ["RELNAME"]
+              kt = os.environ["KT"]
+              app = os.environ["APP"]
+              helm = ["helm", "template", relname]
+              base_args = ["-n", namespace, "-f", str(values)]
+              base_text = command(helm + [str(chart)] + base_args, "Baseline Helm render")
+              baseline = manifests(base_text)
+              mapping = make_host_map(ingress_hosts(baseline, validate=True), namespace)
+
+              # Read the real coalesced Helm values (including dependencies and
+              # defaults), using a temporary local-only chart copy. The probe is
+              # never committed, applied or included in the release chart.
+              with tempfile.TemporaryDirectory(prefix="tx-values-probe-", dir=os.environ["RUNNER_TEMP"]) as folder:
+                  probe_chart = Path(folder) / "chart"
+                  shutil.copytree(chart, probe_chart)
+                  probe_file = probe_chart / "templates" / "tx-isolation-values-probe.yaml"
+                  if probe_file.exists():
+                      fail("A chart template already uses the reserved values probe name.")
+                  probe_file.parent.mkdir(parents=True, exist_ok=True)
+                  probe_file.write_text('apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: tx-values-probe\ndata:\n  values.json: {{ .Values | toJson | quote }}\n')
+                  output = command(helm + [str(probe_chart)] + base_args + ["--show-only", "templates/tx-isolation-values-probe.yaml"],
+                                   "Read effective Helm values")
+                  probe_docs = manifests(output)
+                  if len(probe_docs) != 1 or probe_docs[0].get("kind") != "ConfigMap":
+                      fail("Unexpected Helm values probe output.")
+                  effective = json.loads(probe_docs[0]["data"]["values.json"])
+
+              overlay, changed = build_overlay(effective, mapping, namespace)
+              check_overlay_no_credentials(overlay)
+              payload = json.dumps(overlay, ensure_ascii=False)
+              if len(payload.encode("utf-8")) > 180000:
+                  fail("Generated inline Helm overlay is too large; provide a dedicated release-specific values file.")
+              overlay_path = Path("/tmp/tx-isolated-overrides.json")
+              overlay_path.write_text(payload)
+              overlay_path.chmod(0o600)
+              args = base_args + ["-f", str(overlay_path)]
+              command(["helm", "lint", str(chart), "-f", str(values), "-f", str(overlay_path)], "Isolated Helm lint")
+              final_text = command(helm + [str(chart)] + args, "Isolated Helm render")
+              final = manifests(final_text)
+              existing = json.loads(command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get", "ingress", "-A", "-o", "json"],
+                                            "Read existing ingress hosts", 30))["items"]
+              validate_rendered(final, mapping, namespace, existing)
+              verify_cluster_scope(final, kt, namespace, app)
+              for old, new in sorted(mapping.items()):
+                  print(f"Isolated endpoint: {old} -> {new}")
+              check_dns(mapping)
+              Path("/tmp/rendered.yaml").write_text(final_text)
+              Path("/tmp/hosts.txt").write_text("\n".join(sorted(mapping.values())) + "\n")
+              print(f"Validated {len(final)} rendered resources with {changed} isolated Helm value changes and {len(mapping)} environment endpoints.")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (ValueError, KeyError, TypeError, yaml.YAMLError, OSError):
+                  # Exceptions from YAML/JSON may include confidential values.
+                  fail("Could not parse or safely process the isolated Helm configuration. No cluster modifications were made by the validation step.")
+          PY_ISOLATE
       - name: Check the charts (lint + render with the values file)
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.ISOLATED_HOSTS != 'true' }}
         run: |
           set -euo pipefail
           [ -f "$CHART_PATH/$VALUES" ] || { echo "::error::$CHART_PATH/$VALUES not found on $RESULT_BRANCH"; exit 1; }
@@ -905,18 +1512,23 @@ jobs:
           echo "rendered $(grep -c '^kind:' /tmp/rendered.yaml) resources"
           yq -r 'select(.kind == "Ingress") | .spec.rules[].host' /tmp/rendered.yaml | sort -u > /tmp/hosts.txt
       - name: Safety checks (namespace, Argo CD project, addresses already in use)
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
           # 1) the namespace is free, or belongs to this release's own Argo CD app (a re-run of the same release updates it)
-          if kubectl --kubeconfig "$KA" -n argocd get application "$APP" >/dev/null 2>&1; then
-            [ "$DEPLOY_MODE" = upgrade ] || fail "An application appeared after discovery; refusing to overwrite it"
+          current_uid=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" --ignore-not-found -o jsonpath='{.metadata.uid}')
+          if [ -n "$current_uid" ]; then
+            [ "$DEPLOY_MODE" = upgrade ] && [ "$current_uid" = "$APP_UID" ] || fail "An application appeared or changed identity after discovery; refusing to overwrite it"
             echo "Argo CD app $APP exists - this run updates it"
           elif [ "$DEPLOY_MODE" = upgrade ]; then
             fail "The application selected for upgrade is no longer accessible"
           elif kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" >/dev/null 2>&1; then
-            used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
+            if [ "${ISOLATED_HOSTS:-false}" = true ]; then
+              used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets,daemonsets,jobs,cronjobs,pods,services,persistentvolumeclaims,ingresses -n "$NAMESPACE" -o name | wc -l)
+            else
+              used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
+            fi
             [ "$used" -eq 0 ] || fail "namespace '$NAMESPACE' already has $used workloads from something else - choose another deploy_namespace"
           fi
           # 2) repository, project and destination were verified in the discovery step.
@@ -932,7 +1544,7 @@ jobs:
           fi
           echo "safety checks passed: namespace free or own app, project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE, $(wc -l < /tmp/hosts.txt) addresses free"
       - name: Namespace and image pull secret
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         env:
           HBR_USERNAME: ${{ secrets.HBR_USERNAME }}
           HBR_PASSWORD: ${{ secrets.HBR_PASSWORD }}
@@ -967,9 +1579,10 @@ jobs:
             echo "pull secret $PULL_SECRET_NAME created in $NAMESPACE"
           fi
       - name: Apply the Argo CD Application
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           set -euo pipefail
+          umask 077
           A=/tmp/application.yaml
           cat > "$A" <<EOF
           apiVersion: argoproj.io/v1alpha1
@@ -988,7 +1601,7 @@ jobs:
             project: $ARGO_PROJECT
             source:
               repoURL: https://github.com/${{ github.repository }}.git
-              targetRevision: $RESULT_BRANCH
+              targetRevision: ${DEPLOY_REVISION:-$RESULT_BRANCH}
               path: $CHART_PATH
               helm:
                 releaseName: $RELNAME
@@ -1007,15 +1620,43 @@ jobs:
                 - PruneLast=true
             revisionHistoryLimit: 3
           EOF
-          while IFS='=' read -r k v; do
-            [ -n "$k" ] && K="$k" V="$v" yq -i '.spec.source.helm.parameters += [{"name": strenv(K), "value": strenv(V), "forceString": true}]' "$A"
-          done < /tmp/ns-params.txt
-          echo "Argo CD Application:"; cat "$A"
-          kubectl --kubeconfig "$KA" apply --dry-run=server -f "$A" >/dev/null
-          kubectl --kubeconfig "$KA" apply -f "$A"
+          if [ "${ISOLATED_HOSTS:-false}" = true ]; then
+            # The exact same minimal values overlay was linted and rendered.
+            # Do not log the overlay or the full Application specification.
+            yq -i '.metadata.labels."tractusx.arena2036.de/isolated-hosts" = "true" |
+              .spec.source.helm.valuesObject = load("/tmp/tx-isolated-overrides.json") |
+              .spec.source.helm.skipCrds = true |
+              .spec.syncPolicy.automated.prune = false |
+              .spec.syncPolicy.syncOptions += ["FailOnSharedResource=true"]' "$A"
+            echo "Applying isolated Argo CD application $APP to $NAMESPACE at revision $DEPLOY_REVISION"
+          else
+            while IFS='=' read -r k v; do
+              [ -n "$k" ] && K="$k" V="$v" yq -i '.spec.source.helm.parameters += [{"name": strenv(K), "value": strenv(V), "forceString": true}]' "$A"
+            done < /tmp/ns-params.txt
+            echo "Argo CD Application:"; cat "$A"
+          fi
+          if [ "$OPERATION" = install ]; then
+            # A create (not apply) cannot adopt an application that appeared after discovery.
+            kubectl --kubeconfig "$KA" create --dry-run=server -f "$A" >/dev/null
+            kubectl --kubeconfig "$KA" create -f "$A"
+          else
+            # Preserve the selected Application's identity; a resourceVersion
+            # precondition rejects concurrent edits and cannot create an app.
+            CURRENT=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json)
+            [ "$(jq -r .metadata.uid <<< "$CURRENT")" = "$APP_UID" ] || { echo "::error::Application identity changed"; exit 1; }
+            jq -e --arg app "$APP" --arg ns "$NAMESPACE" --arg dest "$DESTINATION" --arg server "$TARGET_SERVER" --arg argo "$ARGO_SERVER" --arg project "$ARGO_PROJECT" --arg path "$CHART_PATH" --arg repo "$PROJECT_URL" --arg target "$TARGET" --arg previous "$APP_PREVIOUS_RELEASE" --arg isolated "$ISOLATED_HOSTS" '(.metadata.deletionTimestamp == null) and ((.metadata.ownerReferences // []) | length == 0) and .metadata.name == $app and .metadata.labels["app.kubernetes.io/managed-by"] == "github-actions" and .metadata.labels["app.kubernetes.io/name"] == "tx-umbrella" and .metadata.labels["app.kubernetes.io/component"] == $target and .metadata.labels["tractusx.arena2036.de/release"] == $previous and ((.metadata.labels["tractusx.arena2036.de/isolated-hosts"] // "false") == $isolated) and .spec.project == $project and .spec.destination.namespace == $ns and (.spec.destination.name == $dest or .spec.destination.server == $server or .spec.destination.server == $argo) and .spec.source.path == $path and ((.spec.source.repoURL | rtrimstr("/") | rtrimstr(".git")) == $repo) and ((.spec.sources // []) | length == 0)' <<< "$CURRENT" >/dev/null || { echo "::error::Application ownership or destination changed after discovery"; exit 1; }
+            RV=$(jq -er .metadata.resourceVersion <<< "$CURRENT")
+            # Update only our source, sync policy and release label; keep unrelated app settings.
+            yq -o=json "$A" | jq --arg rv "$RV" '{metadata:{resourceVersion:$rv,labels:.metadata.labels},spec:{source:.spec.source,syncPolicy:.spec.syncPolicy,revisionHistoryLimit:.spec.revisionHistoryLimit}}' > /tmp/tx-app-patch.json
+            # JSON merge patch replaces arrays, but absent map keys would survive.
+            # Replace the Helm and sync options intentionally via a JSON patch.
+            jq -n --arg rv "$RV" --arg uid "$APP_UID" --slurpfile p /tmp/tx-app-patch.json '[{op:"test",path:"/metadata/uid",value:$uid},{op:"test",path:"/metadata/resourceVersion",value:$rv},{op:"replace",path:"/spec/source",value:$p[0].spec.source},{op:"add",path:"/spec/syncPolicy",value:$p[0].spec.syncPolicy},{op:"add",path:"/spec/revisionHistoryLimit",value:$p[0].spec.revisionHistoryLimit},{op:"add",path:"/metadata/labels/tractusx.arena2036.de~1release",value:$p[0].metadata.labels["tractusx.arena2036.de/release"]}]' > /tmp/tx-app-json-patch.json
+            kubectl --kubeconfig "$KA" -n argocd patch application "$APP" --type=json --patch-file /tmp/tx-app-json-patch.json --dry-run=server >/dev/null
+            kubectl --kubeconfig "$KA" -n argocd patch application "$APP" --type=json --patch-file /tmp/tx-app-json-patch.json
+          fi
           kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
       - name: Wait until Argo CD reports Synced and Healthy
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           set -euo pipefail
           end=$((SECONDS + ARGO_WAIT_MINUTES * 60)); errs=0
@@ -1034,7 +1675,10 @@ jobs:
               sleep 20; continue
             fi
             errs=0
-            [ "$S" = "Synced Healthy" ] && break
+            if [ "$S" = "Synced Healthy" ]; then
+              actual=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{.status.sync.revision}')
+              [ "$actual" != "$DEPLOY_REVISION" ] || break
+            fi
             if [ $SECONDS -ge $end ]; then
               echo "::error::not Synced/Healthy after $ARGO_WAIT_MINUTES minutes. Resources that are not healthy:"
               kubectl --kubeconfig "$KA" -n argocd get application "$APP" \
@@ -1044,7 +1688,7 @@ jobs:
             sleep 20
           done
       - name: Test — every pod ready, addresses answer over HTTPS
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o wide
           kubectl --kubeconfig "$KT" wait pods -n "$NAMESPACE" --all --for=condition=Ready --timeout=10m --field-selector=status.phase!=Succeeded
@@ -1057,14 +1701,15 @@ jobs:
           done < /tmp/hosts.txt
           [ "$fail" = 0 ] || { echo "::error::some addresses do not answer (DNS, ingress or certificate)"; exit 1; }
       - name: Summary
-        if: ${{ always() && !env.ACT }}
+        if: ${{ always() && !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           {
             echo "## Deploy to $TARGET: \`$RESULT_BRANCH\` → \`${DESTINATION:-?}/$NAMESPACE\` (${{ job.status }})"
             echo; echo "Argo CD app \`${APP:-?}\` · project \`${ARGO_PROJECT:-?}\` · release \`${RELNAME:-?}\` · values \`${VALUES:-?}\` (components as the values file sets them)"
+            echo; echo "Isolated environment endpoints: **${ISOLATED_HOSTS:-false}** · mode: \`${DEPLOY_MODE:-?}\`"
             echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
-            echo; echo "Remove it: delete the Argo CD app \`${APP:-?}\` (its finalizer removes the resources), then the namespace \`$NAMESPACE\`."
+            echo; echo "Remove it using the matching uninstall action and manual confirmation; never delete the whole namespace automatically."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Clean up temporary kubeconfigs
         if: ${{ always() && !env.ACT }}
-        run: rm -f "$RUNNER_TEMP/target.kubeconfig" "$RUNNER_TEMP/argocd.kubeconfig"
+        run: rm -f "$RUNNER_TEMP/target.kubeconfig" "$RUNNER_TEMP/argocd.kubeconfig" /tmp/tx-isolated-overrides.json /tmp/rendered.yaml /tmp/application.yaml /tmp/ns-params.txt /tmp/tx-app-patch.json /tmp/tx-app-json-patch.json
