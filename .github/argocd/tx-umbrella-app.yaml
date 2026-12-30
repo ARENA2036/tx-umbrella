@@ -1,0 +1,69 @@
+###############################################################
+# Tractus-X - umbrella (ARENA2036)
+#
+# Copyright (c) 2026 ARENA2036 e.V.
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License, Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0.
+#
+# SPDX-License-Identifier: Apache-2.0
+###############################################################
+# One Argo CD Application template for ARENA staging and prod.
+# The placeholders are resolved by .github/workflows/deploy-process.yml using
+# the environment selection, workflow inputs, defaults, and existing application settings.
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+
+metadata:
+  name: REPLACE_APP_NAME
+  namespace: argocd
+
+  labels:
+    app.kubernetes.io/name: tx-umbrella
+    app.kubernetes.io/component: REPLACE_ENVIRONMENT
+    app.kubernetes.io/managed-by: github-actions
+
+  annotations:
+    environment.tx-umbrella/type: REPLACE_ENVIRONMENT
+
+spec:
+  # New installs default to tx-umbrella; updates keep the existing project unless overridden.
+  project: REPLACE_PROJECT
+
+  source:
+    repoURL: https://github.com/ARENA2036/tx-umbrella.git
+
+    # Selected deployment branch; staging allows all branches, production allows
+    # release/* and chore/deploy-dataspace-component by default.
+    targetRevision: REPLACE_REVISION
+
+    path: charts/umbrella
+
+    helm:
+      releaseName: REPLACE_RELEASE_NAME
+
+      valueFiles:
+        - REPLACE_VALUES_FILE        # staging: values-staging.yaml · prod: values-prod.yaml
+
+      # Every component switched on or off explicitly (from the workflow's checkboxes).
+      parameters: []
+
+  destination:
+    name: REPLACE_DESTINATION
+    namespace: REPLACE_NAMESPACE
+
+  syncPolicy:
+    automated:
+      prune: REPLACE_PRUNE
+      selfHeal: true
+
+    syncOptions:
+      - CreateNamespace=true
+      - PruneLast=true
+
+  revisionHistoryLimit: 3

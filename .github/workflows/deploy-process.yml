@@ -1,0 +1,752 @@
+###############################################################
+# Tractus-X - umbrella deployment (ARENA2036)
+#
+# Copyright (c) 2026 ARENA2036 e.V.
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License, Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0.
+#
+# SPDX-License-Identifier: Apache-2.0
+###############################################################
+---
+name: Deploy Process to ARENA (Staging / Production) Cluster
+run-name: >-
+  ${{ format('Deploy {0} · {1}', inputs.environment, endsWith(inputs.environment, '-uninstall') && inputs.namespace || inputs.deploy_branch || github.ref_name) }}
+
+# Manual only (Run workflow) - separate from the upgrade workflow, which never deploys.
+# The workflow can live on its own branch: "Branch to deploy" picks the branch whose charts and values are deployed.
+#   staging: any branch -> arenax-staging
+#   prod: release/* or chore/deploy-dataspace-component -> arenax-prod
+# Vault credentials come from existing repository secrets. Known Vault paths and Harbor registry have defaults; GitHub environment variables can override them.
+# Flow: plan -> parallel component validation -> one environment-protected Argo CD deployment -> health tests.
+# Component jobs are read-only; the umbrella Application is applied once with all component flags.
+# Uninstall: removes the COMPLETE install in the namespace typed in the form (Argo CD app and everything it deployed).
+#       The namespace itself, its pull secret and the database volumes created by StatefulSets stay.
+#       To remove single components, run an update without ticking them (staging only: prod does not prune).
+# The form has 25 inputs, the maximum GitHub allows.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment and action. Install = new, update = existing (select all components to keep), uninstall = remove all."
+        type: choice
+        options: [staging-update, staging-install, staging-uninstall, prod-update, prod-install, prod-uninstall]
+        default: staging-update
+      deploy_branch:
+        description: "Branch to deploy (optional). Empty = branch selected above. Not used for uninstall."
+        required: false
+        type: string
+      namespace:
+        description: "Kubernetes namespace (optional for install/update, required for uninstall). Empty = automatic."
+        required: false
+        type: string
+      release_name:
+        description: "Helm release name for new installs. Updates keep the existing release name."
+        required: false
+        type: string
+        default: federated
+      portal:
+        description: "Portal: web interface for onboarding, users and the app marketplace"
+        type: boolean
+        default: false
+      centralidp:
+        description: "Central IdP: Keycloak for the login to all central services"
+        type: boolean
+        default: false
+      sharedidp:
+        description: "Shared IdP: Keycloak for companies without their own login system"
+        type: boolean
+        default: false
+      bpndiscovery:
+        description: "BPN Discovery: finds the BPN for an identifier (e.g. a part number)"
+        type: boolean
+        default: false
+      discoveryfinder:
+        description: "Discovery Finder: finds the right discovery service (e.g. BPN Discovery)"
+        type: boolean
+        default: false
+      selfdescription:
+        description: "Self-Description Factory: creates company and connector self-descriptions"
+        type: boolean
+        default: false
+      ssi-credential-issuer:
+        description: "SSI Credential Issuer: issues credentials (e.g. the membership credential)"
+        type: boolean
+        default: false
+      semantic-hub:
+        description: "Semantic Hub: stores the semantic data models (e.g. SAMM aspect models)"
+        type: boolean
+        default: false
+      bpdm:
+        description: "BPDM: business partner data (e.g. company names, addresses, BPNs)"
+        type: boolean
+        default: false
+      identity-and-trust-bundle:
+        description: "Wallet: identity and trust bundle, needed by the connectors"
+        type: boolean
+        default: false
+      bdrs-server-memory:
+        description: "BDRS: resolves a BPN to a DID, needed by the connectors"
+        type: boolean
+        default: false
+      dataconsumerOne:
+        description: "Data consumer 1: connector that requests data"
+        type: boolean
+        default: false
+      dataconsumerTwo:
+        description: "Data consumer 2: second connector that requests data"
+        type: boolean
+        default: false
+      tx-data-provider:
+        description: "Data provider: connector that offers data, with Digital Twin Registry and submodel server"
+        type: boolean
+        default: false
+      pgadmin4:
+        description: "pgAdmin: web interface for the PostgreSQL databases"
+        type: boolean
+        default: false
+      grafana:
+        description: "Grafana: dashboards for metrics and logs"
+        type: boolean
+        default: false
+      loki:
+        description: "Loki: collects logs (view them in Grafana)"
+        type: boolean
+        default: false
+      prometheus:
+        description: "Prometheus: collects metrics (view them in Grafana)"
+        type: boolean
+        default: false
+      jaeger:
+        description: "Jaeger: shows traces (the path of a request through the services)"
+        type: boolean
+        default: false
+      opentelemetry-collector:
+        description: "OpenTelemetry Collector: receives traces and metrics and passes them on (e.g. to Jaeger)"
+        type: boolean
+        default: false
+      other_components:
+        description: "Other components, comma-separated (e.g. smtp4dev, cert-manager)"
+        required: false
+        type: string
+
+concurrency:
+  group: tractusx-deploy-${{ startsWith(inputs.environment, 'prod') && 'prod' || 'staging' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Environment-specific defaults and optional GitHub environment overrides are resolved in
+  # "Check the branch and settings". Vault credentials remain in existing GitHub secrets.
+  CHART_PATH: charts/umbrella
+  HELM_VERSION: v3.16.4
+  ARGO_WAIT_MINUTES: "30"
+
+jobs:
+  plan:
+    name: 01 · Plan deployment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      components: ${{ steps.selection.outputs.components }}
+      component_matrix: ${{ steps.selection.outputs.matrix }}
+      revision: ${{ steps.revision.outputs.sha }}
+    steps:
+      - name: Check selection
+        id: selection
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+          ACTION: ${{ inputs.environment }}
+          BRANCH: ${{ inputs.deploy_branch || github.ref_name }}
+          NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          set -euo pipefail
+          selected=$(jq -c '[to_entries[] | select(.value == true) | .key] + ((.other_components // "") | gsub(","; " ") | [splits("[[:space:]]+") | select(length > 0)]) | unique' <<<"$INPUTS")
+          if [[ "$ACTION" == *-uninstall ]]; then
+            [ -n "$NAMESPACE" ] || { echo "::error::type the namespace to confirm uninstall"; exit 1; }
+            [ "$(jq length <<<"$selected")" = 0 ] || { echo "::error::uninstall removes the whole application; deselect every component"; exit 1; }
+            echo 'components=[]' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            printf '## Uninstall plan\n\n- Action: `%s`\n- Namespace: `%s`\n- Entire Argo CD Application (no component jobs)\n' "$ACTION" "$NAMESPACE" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] && git check-ref-format "refs/heads/$BRANCH" || { echo "::error::invalid deployment branch"; exit 1; }
+          jq -e 'length > 0 and length <= 256 and all(.[]; test("^[A-Za-z0-9_-]+$"))' <<<"$selected" >/dev/null \
+            || { echo "::error::select at least one valid component (maximum 256)"; exit 1; }
+          echo "components=$selected" >> "$GITHUB_OUTPUT"
+          # Keep the Helm keys unchanged; use readable labels in the GitHub Actions graph.
+          matrix=$(jq -c '{include: map(. as $key | {component: $key, label: ({"identity-and-trust-bundle":"Wallet", "tx-data-provider":"Data Provider", "dataconsumerOne":"Data Consumer 1", "dataconsumerTwo":"Data Consumer 2", "bdrs-server-memory":"BDRS", "pgadmin4":"pgAdmin", "opentelemetry-collector":"OpenTelemetry Collector"}[$key] // $key)})}' <<<"$selected")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          {
+            printf '## Deployment plan\n\n- Action: `%s`\n- Branch: `%s`\n\n' "$ACTION" "$BRANCH"
+            echo '| Selected component | Preflight |'
+            echo '| --- | --- |'
+            jq -r '.[] | "| `" + . + "` | Component validation job |"' <<<"$selected"
+            if [[ "$ACTION" == staging-* ]]; then
+              echo; echo '> **Staging:** components not selected will be disabled and may be pruned.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Resolve deployment revision
+        if: ${{ !endsWith(inputs.environment, '-uninstall') }}
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/${{ inputs.deploy_branch || github.ref_name }}
+          persist-credentials: false
+          sparse-checkout: charts/umbrella
+      - name: Record revision for validation
+        if: ${{ !endsWith(inputs.environment, '-uninstall') }}
+        id: revision
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Validated chart revision: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+
+  validate_components:
+    name: 02 · Validate ${{ matrix.label }}
+    needs: plan
+    if: ${{ !endsWith(inputs.environment, '-uninstall') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.component_matrix) }}
+    steps:
+      - name: Check out the planned chart revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: charts/umbrella
+      - name: Validate component configuration
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          set -euo pipefail
+          # ubuntu-latest has Mike Farah yq v4 and jq. Never read or upload secret values.
+          yq -o=json '.' "$CHART_PATH/values.yaml" | jq -e --arg c "$COMPONENT" \
+            'has($c) and (.[$c] | type == "object" and (.enabled | type == "boolean"))' >/dev/null \
+            || { echo "::error::$COMPONENT has no boolean enabled flag in $CHART_PATH/values.yaml"; exit 1; }
+          # A component can be an umbrella template (no direct Helm dependency), or a dependency/alias.
+          dependency=$(yq -o=json '.' "$CHART_PATH/Chart.yaml" | jq -c --arg c "$COMPONENT" '[.dependencies[]? | select((.alias // .name) == $c)]')
+          if [ "$(jq length <<<"$dependency")" -gt 0 ]; then
+            jq -e --arg flag "$COMPONENT.enabled" 'all(.[]; ((.condition // "") | split(",") | map(gsub("[[:space:]]"; "")) | index($flag)) != null)' <<<"$dependency" >/dev/null \
+              || { echo "::error::$COMPONENT Helm dependency does not use $COMPONENT.enabled as its condition"; exit 1; }
+          fi
+          {
+            printf '## %s\n\n' "$COMPONENT"
+            echo '- Boolean enable flag: valid'
+            if [ "$(jq length <<<"$dependency")" -gt 0 ]; then
+              echo '- Helm dependency condition: valid'
+            else
+              echo '- No direct Helm dependency; umbrella template flag validated'
+            fi
+            echo '- Full Helm render and runtime health checks run in the deployment job.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [plan, validate_components]
+    # Uninstall has no component matrix. Never deploy if a validation failed or a run was cancelled.
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.validate_components.result == 'success' || (endsWith(inputs.environment, '-uninstall') && needs.validate_components.result == 'skipped')) }}
+    name: "03 · ${{ endsWith(inputs.environment, '-uninstall') && 'Uninstall' || 'Deploy & verify' }} · ${{ inputs.environment }} · ${{ endsWith(inputs.environment, '-uninstall') && inputs.namespace || inputs.deploy_branch || github.ref_name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: arena-${{ startsWith(inputs.environment, 'prod') && 'prod' || 'staging' }}    # add required reviewers to arena-staging / arena-prod
+    env:
+      ENVIRONMENT: ${{ startsWith(inputs.environment, 'prod') && 'prod' || 'staging' }}
+      # with the '-': 'staging-uninstall' also ends with 'install'
+      MODE: ${{ endsWith(inputs.environment, '-uninstall') && 'uninstall' || endsWith(inputs.environment, '-install') && 'install' || 'update' }}
+    steps:
+      # ------------------------------------------------------------ 1. what, where, allowed?
+      - name: Check the branch and settings
+        env:
+          # the branch whose charts are deployed (form field), else the branch this workflow runs from
+          BRANCH: ${{ inputs.deploy_branch || github.ref_name }}
+          # from the GitHub environment arena-<environment> (Settings -> Environments -> Environment variables)
+          V_ARGO_PROJECT: ${{ vars.ARGO_PROJECT }}
+          V_ARGO_APP_NAME: ${{ vars.ARGO_APP_NAME }}
+          V_ARGO_DESTINATION: ${{ vars.ARGO_DESTINATION }}
+          V_K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+          V_HELM_RELEASE_NAME: ${{ vars.HELM_RELEASE_NAME }}
+          V_VALUES_FILE: ${{ vars.VALUES_FILE }}
+          V_VAULT_KUBECONFIG_PATH: ${{ vars.VAULT_KUBECONFIG_PATH }}
+          V_VAULT_ARGOCD_KUBECONFIG_PATH: ${{ vars.VAULT_ARGOCD_KUBECONFIG_PATH }}
+          V_REGISTRY_SERVER: ${{ vars.REGISTRY_SERVER }}
+          V_PULL_SECRET_NAME: ${{ vars.PULL_SECRET_NAME }}
+          V_ALLOWED_BRANCHES: ${{ vars.ALLOWED_BRANCHES }}
+          # from the Run workflow form
+          V_NS_INPUT: ${{ inputs.namespace }}
+          V_REL_INPUT: ${{ inputs.release_name }}
+          INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # defaults for the optional ones
+          APP="${V_ARGO_APP_NAME:-}"
+          VALUES="${V_VALUES_FILE:-values-$ENVIRONMENT.yaml}"
+          PULL="${V_PULL_SECRET_NAME:-harbor-creds}"
+          # Reuse the paths in the existing ARENA deployment workflows and the registry in both values files.
+          # Both configs are fetched from the Vault selected for this environment; overrides remain optional.
+          VAULT_PATH="${V_VAULT_KUBECONFIG_PATH:-staging/infra/cluster-$ENVIRONMENT}"
+          VAULT_ARGOCD_PATH="${V_VAULT_ARGOCD_KUBECONFIG_PATH:-staging/infra/cluster-prod}"
+          REGISTRY="${V_REGISTRY_SERVER:-harbor-hub-shared.arena.3ascloud.de}"
+          # Registered cluster names in central Argo CD (ARENA2036).
+          V_ARGO_DESTINATION="${V_ARGO_DESTINATION:-arenax-$ENVIRONMENT}"
+          case "$ENVIRONMENT" in
+            staging) ALLOWED="${V_ALLOWED_BRANCHES:-*}"; PRUNE=true ;;
+            prod)    ALLOWED="${V_ALLOWED_BRANCHES:-release/* chore/deploy-dataspace-component}"; PRUNE=false ;;
+          esac
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "branch to deploy '$BRANCH' is not a valid branch name"
+          if [ "$MODE" = uninstall ]; then
+            # nothing is deployed from a branch; the typed namespace is the confirmation
+            [ -n "$V_NS_INPUT" ] || fail "uninstall needs the namespace typed in the form (e.g. tx-umbrella-$ENVIRONMENT)"
+            ticked=$(jq -r '[to_entries[] | select(.value == true or .value == "true") | .key] + [.other_components // "" | select(. != "")] | join(" ")' <<<"$INPUTS")
+            [ -z "$ticked" ] || fail "uninstall removes the complete install, but components are chosen: $ticked. Untick them, or use $ENVIRONMENT-update to change single components"
+          fi
+          # Split only on whitespace; do not expand branch patterns against files in the runner directory.
+          read -r -a allowed_patterns <<< "$ALLOWED"
+          ok=false
+          for pat in "${allowed_patterns[@]}"; do
+            [[ "$BRANCH" == $pat ]] && ok=true
+          done
+          [ "$MODE" = uninstall ] || $ok || fail "$ENVIRONMENT deploys only from: $ALLOWED (not '$BRANCH')"
+          # ARGO_PROJECT, K8S_NAMESPACE and HELM_RELEASE_NAME may be detected by the existing discovery step.
+          # Kubernetes names: lowercase letters, digits, '-' (catches placeholders like VALUE or REPLACE_ME)
+          for n in NS_INPUT REL_INPUT K8S_NAMESPACE HELM_RELEASE_NAME ARGO_PROJECT ARGO_DESTINATION ARGO_APP_NAME; do
+            v="V_$n"; [ -n "${!v:-}" ] || continue
+            n="${n/NS_INPUT/namespace (form)}"; n="${n/REL_INPUT/release name (form)}"
+            [[ "${!v}" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] \
+              || fail "$n='${!v}' is not a valid name (lowercase letters, digits, '-'): set the real value"
+            # example words that are not real values
+            [[ "${!v}" =~ (^|-)(value|real|replace|your|example|changeme|todo|xxx)(-|$) ]] \
+              && fail "$n='${!v}' looks like a placeholder: set the real value (ask your team / Argo CD)"
+          done
+          {
+            echo "ARGO_PROJECT=${V_ARGO_PROJECT:-}"; echo "APP=$APP"; echo "DESTINATION=$V_ARGO_DESTINATION"
+            echo "NAMESPACE=${V_K8S_NAMESPACE:-}"; echo "RELEASE=${V_HELM_RELEASE_NAME:-}"; echo "VALUES=$VALUES"
+            echo "VAULT_PATH=$VAULT_PATH"; echo "VAULT_ARGOCD_PATH=$VAULT_ARGOCD_PATH"
+            echo "REGISTRY_SERVER=$REGISTRY"; echo "PULL_SECRET_NAME=$PULL"; echo "PRUNE=$PRUNE"
+            echo "NS_INPUT=${V_NS_INPUT:-}"; echo "REL_INPUT=${V_REL_INPUT:-}"; echo "DEPLOY_REF=$BRANCH"
+          } >> "$GITHUB_ENV"
+          [ "$MODE" = uninstall ] && { echo "$ENVIRONMENT (uninstall) -> cluster $V_ARGO_DESTINATION · namespace $V_NS_INPUT"; exit 0; }
+          echo "$ENVIRONMENT ($MODE) from $BRANCH -> cluster $V_ARGO_DESTINATION · $VALUES (app, project, namespace and release: set or found on the cluster)"
+      # the branch to deploy (charts + values) ...
+      - name: Check out the branch to deploy
+        if: ${{ env.MODE != 'uninstall' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      # ... and this workflow's own branch for the Argo CD template (it may not exist on the branch to deploy)
+      - name: Check out the deploy templates
+        if: ${{ env.MODE != 'uninstall' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .deploy-workflow
+          sparse-checkout: .github/argocd
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install kubectl, yq, vault
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && sudo install -m755 kubectl /usr/local/bin/
+          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 && sudo install -m755 /tmp/yq /usr/local/bin/yq; }
+          curl -fsSL https://releases.hashicorp.com/vault/1.21.2/vault_1.21.2_linux_amd64.zip -o /tmp/vault.zip && unzip -q -o /tmp/vault.zip -d /tmp && sudo install -m755 /tmp/vault /usr/local/bin/
+
+      # ------------------------------------------------------------ 2. cluster access (Vault) and where tx-umbrella runs
+      - name: Connect to the target cluster and the central Argo CD
+        env:
+          # Select the complete matching Vault pair. Never fall back to another environment.
+          VAULT_SUFFIX: ${{ startsWith(inputs.environment, 'prod') && 'PROD' || 'STAGING' }}
+          VAULT_ADDR: ${{ secrets[format('VAULT_ADDR_{0}', startsWith(inputs.environment, 'prod') && 'PROD' || 'STAGING')] }}
+          VAULT_TOKEN: ${{ secrets[format('VAULT_TOKEN_{0}', startsWith(inputs.environment, 'prod') && 'PROD' || 'STAGING')] }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$VAULT_ADDR" ] || { echo "::error::no Vault address secret (VAULT_ADDR_${VAULT_SUFFIX}) in Settings -> Secrets and variables -> Actions"; exit 1; }
+          [ -n "$VAULT_TOKEN" ] || { echo "::error::no Vault token secret (VAULT_TOKEN_${VAULT_SUFFIX}) in Settings -> Secrets and variables -> Actions"; exit 1; }
+          vault kv get -field=config "$VAULT_PATH" > "$RUNNER_TEMP/target.kubeconfig"
+          vault kv get -field=config "$VAULT_ARGOCD_PATH" > "$RUNNER_TEMP/argocd.kubeconfig"
+          { echo "KT=$RUNNER_TEMP/target.kubeconfig"; echo "KA=$RUNNER_TEMP/argocd.kubeconfig"; } >> "$GITHUB_ENV"
+          kubectl --kubeconfig "$RUNNER_TEMP/target.kubeconfig" cluster-info | head -1
+          kubectl --kubeconfig "$RUNNER_TEMP/argocd.kubeconfig" get ns argocd >/dev/null && echo "central Argo CD reachable"
+      # ------------------------------------------------------------ uninstall (all later steps are skipped)
+      - name: Uninstall
+        if: ${{ env.MODE == 'uninstall' }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          NAMESPACE="$NS_INPUT"; echo "NAMESPACE=$NAMESPACE" >> "$GITHUB_ENV"
+          SERVER=$(kubectl --kubeconfig "$KT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          # only a tx-umbrella app on this cluster AND in exactly the typed namespace
+          kubectl --kubeconfig "$KA" -n argocd get applications -o json | jq -r --arg d "$DESTINATION" --arg s "$SERVER" --arg n "$NAMESPACE" '.items[]
+            | select(.spec.destination.namespace == $n and (.spec.destination.name == $d or .spec.destination.server == $s))
+            | select([.spec.source, .spec.sources[]?] | map((.repoURL // ""), (.path // ""), (.chart // "")) | any(test("umbrella"; "i")))
+            | [.metadata.name, (.spec.source.helm.releaseName // .spec.sources[0].helm.releaseName // .metadata.name), ((.metadata.ownerReferences // []) | length)] | @tsv' > /tmp/uninstall-apps.tsv
+          n=$(wc -l < /tmp/uninstall-apps.tsv)
+          [ "$n" -le 1 ] || { cat /tmp/uninstall-apps.tsv; fail "more than one tx-umbrella app in $DESTINATION/$NAMESPACE - nothing removed"; }
+          if [ "$n" -eq 1 ]; then
+            IFS=$'\t' read -r APP RELEASE owners < /tmp/uninstall-apps.tsv
+            [ "$owners" -eq 0 ] || fail "Argo CD app '$APP' is created by an ApplicationSet and would come back - remove it there. Nothing removed"
+            { echo "APP=$APP"; echo "RELEASE=$RELEASE"; } >> "$GITHUB_ENV"
+            echo "Removing Argo CD app $APP ($DESTINATION/$NAMESPACE) with these resources:"
+            kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{range .status.resources[*]}  {.kind}/{.name}{"\n"}{end}'
+            # without this finalizer Argo CD deletes only the app and leaves everything running
+            kubectl --kubeconfig "$KA" -n argocd patch application "$APP" --type merge \
+              -p '{"metadata":{"finalizers":["resources-finalizer.argocd.argoproj.io"]}}'
+            kubectl --kubeconfig "$KA" -n argocd delete application "$APP" --wait=true --timeout="${ARGO_WAIT_MINUTES}m" \
+              || fail "Argo CD app '$APP' is not fully removed - check it in Argo CD"
+          else
+            # no Argo CD app: an umbrella release installed directly with Helm
+            helm --kubeconfig "$KT" list -a -n "$NAMESPACE" -o json | jq -r '.[] | select(.chart | startswith("umbrella-")) | .name' > /tmp/uninstall-releases.txt
+            n=$(wc -l < /tmp/uninstall-releases.txt)
+            [ "$n" -eq 1 ] || fail "found $n umbrella installs in $DESTINATION/$NAMESPACE (expected 1) - nothing removed"
+            RELEASE=$(cat /tmp/uninstall-releases.txt)
+            { echo "APP=-"; echo "RELEASE=$RELEASE"; } >> "$GITHUB_ENV"
+            helm --kubeconfig "$KT" uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout "${ARGO_WAIT_MINUTES}m"
+          fi
+          echo "Still in $NAMESPACE (namespace and database volumes are kept on purpose):"
+          kubectl --kubeconfig "$KT" get deployments,statefulsets,pvc -n "$NAMESPACE"
+
+      - name: Find the running install (update) or check the new one (install)
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          if [ "$MODE" = install ]; then
+            # NEW install: namespace / release / app from the environment variables, or simple defaults
+            # form field first, then the environment variable, then a default
+            NAMESPACE="${NS_INPUT:-${NAMESPACE:-tx-umbrella-$ENVIRONMENT}}"; RELEASE="${REL_INPUT:-${RELEASE:-federated}}"
+            APP="${APP:-$NAMESPACE}"; ARGO_PROJECT="${ARGO_PROJECT:-tx-umbrella}"
+            kubectl --kubeconfig "$KA" -n argocd get application "$APP" >/dev/null 2>&1 \
+              && fail "Argo CD app '$APP' already exists - choose $ENVIRONMENT-update, or set ARGO_APP_NAME to a new name"
+            if kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" >/dev/null 2>&1; then
+              used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
+              [ "$used" -eq 0 ] || fail "namespace '$NAMESPACE' already has $used workloads - choose $ENVIRONMENT-update, or set K8S_NAMESPACE to a new namespace"
+            fi
+            echo "::notice::new install: the addresses (ingress hosts) come from $VALUES - if another install uses the same hosts, they clash"
+            { echo "APP=$APP"; echo "ARGO_PROJECT=$ARGO_PROJECT"; echo "NAMESPACE=$NAMESPACE"; echo "RELEASE=$RELEASE"; } >> "$GITHUB_ENV"
+            echo "-> NEW install: Argo CD app $APP · project $ARGO_PROJECT · $DESTINATION/$NAMESPACE · release $RELEASE"
+            exit 0
+          fi
+          # UPDATE: find the running install
+          # 1) the Argo CD Application of this repo on this cluster (or the one named in ARGO_APP_NAME)
+          kubectl --kubeconfig "$KA" -n argocd get applications -o json > /tmp/apps.json
+          SERVER=$(kubectl --kubeconfig "$KT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          # apps on this cluster (destination by name or by server address)
+          ONCLUSTER='select(.spec.destination.name == $d or .spec.destination.server == $s)'
+          echo "Argo CD apps on $DESTINATION:"
+          jq -r --arg d "$DESTINATION" --arg s "$SERVER" ".items[] | $ONCLUSTER"' | "  \(.metadata.name)  project=\(.spec.project)  namespace=\(.spec.destination.namespace)  repo=\(.spec.source.repoURL // .spec.sources[0].repoURL // "-")  path/chart=\(.spec.source.path // .spec.source.chart // "-")"' /tmp/apps.json || true
+          jq -r --arg d "$DESTINATION" --arg s "$SERVER" --arg a "$APP" --arg n "$NS_INPUT" '.items[]
+            | select($n == "" or .spec.destination.namespace == $n)
+            | select(($a != "" and .metadata.name == $a) or ($a == "" and (.spec.destination.name == $d or .spec.destination.server == $s)
+                and (((.spec.source.repoURL // .spec.sources[0].repoURL // "") | test("umbrella"; "i")) or ((.spec.source.path // .spec.source.chart // "") | test("umbrella"; "i")))))
+            | [.metadata.name, .spec.project, .spec.destination.namespace, (.spec.source.helm.releaseName // .spec.sources[0].helm.releaseName // .metadata.name)] | @tsv' /tmp/apps.json > /tmp/found-apps.tsv
+          n=$(wc -l < /tmp/found-apps.tsv)
+          if [ "$n" -gt 1 ]; then
+            echo "Argo CD apps for tx-umbrella on $DESTINATION:"; cat /tmp/found-apps.tsv
+            fail "more than one tx-umbrella app on $DESTINATION - set ARGO_APP_NAME in arena-$ENVIRONMENT to the one to update"
+          fi
+          if [ "$n" -eq 1 ]; then
+            IFS=$'\t' read -r a_app a_proj a_ns a_rel < /tmp/found-apps.tsv
+            echo "found Argo CD app: $a_app (project $a_proj, namespace $a_ns, release $a_rel)"
+            APP="$a_app"; ARGO_PROJECT="${ARGO_PROJECT:-$a_proj}"; NAMESPACE="${NAMESPACE:-$a_ns}"; RELEASE="${RELEASE:-$a_rel}"
+            # release name from the form: only used if the app has nothing deployed yet - renaming a running
+            # release would recreate every resource under new names (new volumes = data gone)
+            deployed=$(jq -r --arg a "$a_app" '.items[] | select(.metadata.name == $a) | (.status.resources // []) | length' /tmp/apps.json)
+            if [ -n "$REL_INPUT" ] && [ "$REL_INPUT" != "$RELEASE" ]; then
+              if [ "$deployed" -eq 0 ]; then
+                echo "app has nothing deployed yet - using release name '$REL_INPUT' from the form"; RELEASE="$REL_INPUT"
+              else
+                echo "::notice::keeping the running release name '$RELEASE' (form says '$REL_INPUT'): renaming a running release would recreate everything. For a new release choose $ENVIRONMENT-install with a new namespace"
+              fi
+            fi
+          elif [ -n "$APP" ]; then
+            fail "Argo CD app '$APP' (ARGO_APP_NAME) not found"
+          elif [ -n "$NS_INPUT" ]; then
+            fail "no tx-umbrella app in namespace '$NS_INPUT' on $DESTINATION - nothing to update. For a new install there, choose $ENVIRONMENT-install"
+          fi
+          # 2) otherwise the umbrella Helm release on the target cluster
+          if [ -z "$NAMESPACE" ] || [ -z "$RELEASE" ]; then
+            helm --kubeconfig "$KT" list -A -o json | jq -r '.[] | select(.chart | startswith("umbrella-")) | [.name, .namespace, .chart] | @tsv' > /tmp/found-releases.tsv
+            n=$(wc -l < /tmp/found-releases.tsv)
+            if [ "$n" -gt 1 ]; then
+              echo "umbrella releases on $DESTINATION:"; cat /tmp/found-releases.tsv
+              fail "more than one umbrella release - set K8S_NAMESPACE and HELM_RELEASE_NAME in arena-$ENVIRONMENT"
+            fi
+            if [ "$n" -eq 1 ]; then
+              IFS=$'\t' read -r h_rel h_ns h_chart < /tmp/found-releases.tsv
+              echo "found Helm release: $h_rel in $h_ns ($h_chart)"
+              NAMESPACE="${NAMESPACE:-$h_ns}"; RELEASE="${RELEASE:-$h_rel}"
+            fi
+          fi
+          # 3) otherwise read it from the running components: their Helm labels carry the release name
+          if [ -z "$NAMESPACE" ] || [ -z "$RELEASE" ]; then
+            kubectl --kubeconfig "$KT" get deployments,statefulsets -A -o json \
+              | jq -r '.items[] | select((.metadata.labels["helm.sh/chart"] // "") | test("^(portal|centralidp|sharedidp|tractusx-connector|bdrs-server-memory|identity-and-trust-bundle|bpndiscovery|discoveryfinder|semantic-hub|sdfactory|ssi-credential-issuer|digital-twin-registry)-"))
+                  | [.metadata.namespace, (.metadata.labels["app.kubernetes.io/instance"] // "-"), (.metadata.labels["helm.sh/chart"])] | @tsv' \
+              | sort -u > /tmp/found-components.tsv || true
+            if [ -s /tmp/found-components.tsv ]; then
+              echo "Tractus-X components running on $DESTINATION (namespace, release, chart):"; sed 's/^/  /' /tmp/found-components.tsv
+              cut -f1,2 /tmp/found-components.tsv | sort -u > /tmp/found-ns-rel.tsv
+              if [ "$(wc -l < /tmp/found-ns-rel.tsv)" -eq 1 ]; then
+                IFS=$'\t' read -r c_ns c_rel < /tmp/found-ns-rel.tsv
+                echo "found from running components: release $c_rel in $c_ns"
+                NAMESPACE="${NAMESPACE:-$c_ns}"; RELEASE="${RELEASE:-$c_rel}"
+              else
+                echo "namespace / release pairs:"; sed 's/^/  /' /tmp/found-ns-rel.tsv
+                fail "Tractus-X components run under more than one namespace/release - set K8S_NAMESPACE and HELM_RELEASE_NAME in arena-$ENVIRONMENT to the umbrella one (see the list above)"
+              fi
+            fi
+          fi
+          [ -n "$NAMESPACE" ] && [ -n "$RELEASE" ] || fail "no running tx-umbrella found on $DESTINATION - nothing to update. For a new install choose $ENVIRONMENT-install"
+          if [ -z "$ARGO_PROJECT" ]; then ARGO_PROJECT=tx-umbrella; echo "::notice::no Argo CD project found or set - using 'tx-umbrella'"; fi
+          APP="${APP:-$NAMESPACE}"
+          { echo "APP=$APP"; echo "ARGO_PROJECT=$ARGO_PROJECT"; echo "NAMESPACE=$NAMESPACE"; echo "RELEASE=$RELEASE"; } >> "$GITHUB_ENV"
+          echo "-> Argo CD app $APP · project $ARGO_PROJECT · $DESTINATION/$NAMESPACE · release $RELEASE"
+
+      - name: Check that the Argo CD project allows this destination
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          SERVER=$(kubectl --kubeconfig "$KT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          kubectl --kubeconfig "$KA" -n argocd get appprojects -o json > /tmp/projects.json
+          # destinations of a project: name / server / namespace, each may be a glob like '*'
+          allows() {
+            jq -r --arg p "$1" '.items[] | select(.metadata.name == $p) | .spec.destinations[]? | [(.name // ""), (.server // ""), (.namespace // "")] | join("|")' /tmp/projects.json \
+              | while IFS='|' read -r dn ds dns; do
+                  { [ -n "$dn" ] && [[ "$DESTINATION" == $dn ]]; } || { [ -n "$ds" ] && [[ "$SERVER" == $ds ]]; } || continue
+                  [[ "$NAMESPACE" == $dns ]] && { echo yes; break; }
+                done
+          }
+          jq -e --arg p "$ARGO_PROJECT" '.items[] | select(.metadata.name == $p)' /tmp/projects.json >/dev/null \
+            || { echo "::error::Argo CD project '$ARGO_PROJECT' does not exist"; exit 1; }
+          if [ "$(allows "$ARGO_PROJECT")" = yes ]; then echo "project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE"; exit 0; fi
+          echo "Argo CD projects that allow $DESTINATION/$NAMESPACE:"
+          found=0
+          for p in $(jq -r '.items[].metadata.name' /tmp/projects.json); do [ "$(allows "$p")" = yes ] && { echo "  $p"; found=1; }; done
+          [ "$found" = 1 ] || echo "  (none)"
+          echo "Destinations of project $ARGO_PROJECT:"
+          jq -r --arg p "$ARGO_PROJECT" '.items[] | select(.metadata.name == $p) | .spec.destinations[]? | "  cluster=\(.name // "-")  server=\(.server // "-")  namespace=\(.namespace // "-")"' /tmp/projects.json
+          echo "::error::Argo CD project '$ARGO_PROJECT' may not deploy to $DESTINATION/$NAMESPACE - set ARGO_PROJECT (and K8S_NAMESPACE) in arena-$ENVIRONMENT to an allowed pair (see above), or ask your Argo CD admin to allow it"
+          exit 1
+
+      # ------------------------------------------------------------ 3. which components
+      - name: Choose components
+        if: ${{ env.MODE != 'uninstall' }}
+        env:
+          SELECTED_COMPONENTS: ${{ needs.plan.outputs.components }}
+        run: |
+          set -euo pipefail
+          # Use exactly the matrix selection validated on this revision, including other_components.
+          for f in $VALUES; do
+            [ -f "$CHART_PATH/$f" ] || { echo "::error::values file $CHART_PATH/$f not found on branch $DEPLOY_REF"; exit 1; }
+          done
+          yq -r 'to_entries | map(select(.value | tag == "!!map")) | map(select(.value | has("enabled"))) | .[].key' "$CHART_PATH/values.yaml" > /tmp/known.txt
+          while read -r c; do
+            grep -Fxq -- "$c" /tmp/known.txt || { echo "::error::unknown component '$c' on this revision"; exit 1; }
+          done < <(jq -r '.[]' <<<"$SELECTED_COMPONENTS")
+          # Explicitly switch every component on or off; no separate Argo CD writes per component.
+          : > /tmp/components.txt
+          while read -r c; do
+            on=false
+            jq -e --arg c "$c" 'index($c) != null' <<<"$SELECTED_COMPONENTS" >/dev/null && on=true
+            echo "$c=$on" >> /tmp/components.txt
+          done < /tmp/known.txt
+          ON=$(grep '=true$' /tmp/components.txt | cut -d= -f1 | tr '\n' ' ' || true)
+          [ -n "$ON" ] || { echo "::error::no component ticked - tick the components you need"; exit 1; }
+          echo "ON : $ON"
+          echo "OFF: $(grep '=false$' /tmp/components.txt | cut -d= -f1 | tr '\n' ' ' || true)"
+          echo "COMPONENTS_ON=$ON" >> "$GITHUB_ENV"
+          if [ "$PRUNE" = true ]; then
+            echo "::notice::Argo CD removes every component that is not ticked from $NAMESPACE"
+          fi
+          if grep -qE '^(dataconsumerOne|dataconsumerTwo|tx-data-provider)=true$' /tmp/components.txt \
+             && ! grep -qE '^(identity-and-trust-bundle|bdrs-server-memory)=true$' /tmp/components.txt; then
+            echo "::notice::connectors without wallet/BDRS in this deploy - they use the ones already running on the cluster"
+          fi
+
+      # ------------------------------------------------------------ 4. check the charts before deploying
+      - name: Check the charts (dependencies, lint, render with the values files)
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          # Argo CD builds only the dependencies of the umbrella chart. Packages of nested local charts must be in Git,
+          # otherwise their components are silently left out of the deployment.
+          for c in tx-data-provider identity-and-trust-bundle; do
+            if helm dependency list "charts/$c" 2>/dev/null | grep -wE 'missing|wrong version'; then
+              echo "::error::charts/$c/charts lacks the packages above - run 'helm dependency build' for the nested charts and commit the .tgz files"; exit 1
+            fi
+          done
+          # build local chart dependencies bottom-up (charts referenced via file:// first)
+          for c in $(ls -d charts/*/ | sed 's#/$##'); do [ "$c" = "$CHART_PATH" ] || helm dependency build "$c" >/dev/null 2>&1 || true; done
+          helm dependency build "$CHART_PATH"
+          SETS=(); while IFS='=' read -r c on; do SETS+=(--set "$c.enabled=$on"); done < /tmp/components.txt
+          ARGS=(); for f in $VALUES; do ARGS+=(-f "$CHART_PATH/$f"); done
+          helm lint "$CHART_PATH" "${ARGS[@]}" "${SETS[@]}"
+          helm template "$RELEASE" "$CHART_PATH" -n "$NAMESPACE" "${ARGS[@]}" "${SETS[@]}" > /tmp/rendered.yaml
+          echo "rendered $(grep -c '^kind:' /tmp/rendered.yaml) resources"
+          yq -r 'select(.kind == "Ingress") | .spec.rules[].host' /tmp/rendered.yaml | sort -u > /tmp/hosts.txt
+          echo "addresses: $(wc -l < /tmp/hosts.txt)"
+
+      # ------------------------------------------------------------ 5. build the Argo CD Application
+      - name: Build the Argo CD Application
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          REVISION="$DEPLOY_REF"
+          T=.deploy-workflow/.github/argocd/tx-umbrella-app.yaml; G=/tmp/application.yaml
+          cp "$T" "$G"
+          V1=$(echo "$VALUES" | awk '{print $1}')
+          sed -i -e "s|REPLACE_APP_NAME|$APP|g" -e "s|REPLACE_ENVIRONMENT|$ENVIRONMENT|g" -e "s|REPLACE_PROJECT|$ARGO_PROJECT|g" \
+                 -e "s|REPLACE_REVISION|$REVISION|g" -e "s|REPLACE_RELEASE_NAME|$RELEASE|g" \
+                 -e "s|REPLACE_VALUES_FILE|$V1|g" \
+                 -e "s|REPLACE_DESTINATION|$DESTINATION|g" -e "s|REPLACE_NAMESPACE|$NAMESPACE|g" -e "s|REPLACE_PRUNE|$PRUNE|g" "$G"
+          for f in $(echo "$VALUES" | cut -s -d' ' -f2-); do F="$f" yq -i '.spec.source.helm.valueFiles += [strenv(F)]' "$G"; done
+          # every component explicitly on or off (from "Choose components")
+          while IFS='=' read -r c on; do
+            C="$c" ON="$on" yq -i '.spec.source.helm.parameters += [{"name": strenv(C) + ".enabled", "value": strenv(ON)}]' "$G"
+          done < /tmp/components.txt
+          if grep -v '^ *#' "$G" | grep -q 'REPLACE_'; then echo "::error::unresolved placeholders:"; grep -v '^ *#' "$G" | grep 'REPLACE_'; exit 1; fi
+          yq -i '.spec.syncPolicy.automated.prune = (.spec.syncPolicy.automated.prune == "true" or .spec.syncPolicy.automated.prune == true)' "$G"
+          echo "Argo CD Application:"; cat "$G"
+
+      # ------------------------------------------------------------ 6. namespace, pull secret, deploy through Argo CD
+      - name: Confirm the deployment branch still matches the validated revision
+        if: ${{ env.MODE != 'uninstall' }}
+        env:
+          EXPECTED_REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          set -euo pipefail
+          current=$(git ls-remote --exit-code origin "refs/heads/$DEPLOY_REF" | cut -f1)
+          [ "$current" = "$EXPECTED_REVISION" ] || { echo "::error::deployment branch moved after validation; rerun the workflow"; exit 1; }
+
+      - name: Namespace and image pull secret
+        if: ${{ env.MODE != 'uninstall' }}
+        env:
+          HBR_USERNAME: ${{ secrets.HBR_USERNAME }}
+          HBR_PASSWORD: ${{ secrets.HBR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          kubectl --kubeconfig "$KT" create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl --kubeconfig "$KT" apply -f -
+          uses=$(grep -c "$PULL_SECRET_NAME" "$CHART_PATH/$VALUES" || true)
+          if [ -n "${HBR_USERNAME:-}" ] && [ -n "${HBR_PASSWORD:-}" ]; then
+            kubectl --kubeconfig "$KT" create secret docker-registry "$PULL_SECRET_NAME" --docker-server="$REGISTRY_SERVER" \
+              --docker-username="$HBR_USERNAME" --docker-password="$HBR_PASSWORD" -n "$NAMESPACE" --dry-run=client -o yaml \
+              | kubectl --kubeconfig "$KT" apply -f -
+            echo "pull secret $PULL_SECRET_NAME created/updated in $NAMESPACE"
+          elif kubectl --kubeconfig "$KT" get secret "$PULL_SECRET_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+            echo "no Harbor login in the repo secrets - using the existing $PULL_SECRET_NAME in $NAMESPACE"
+          elif [ "$uses" -gt 0 ]; then
+            echo "::warning::$VALUES uses '$PULL_SECRET_NAME' $uses times, but there is no Harbor login (secrets HBR_USERNAME / HBR_PASSWORD) and no existing secret in $NAMESPACE. Public images still work; private ones end in ImagePullBackOff."
+          else
+            echo "no pull secret needed ($VALUES does not use $PULL_SECRET_NAME)"
+          fi
+
+      - name: Apply the Argo CD Application
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          set -euo pipefail
+          kubectl --kubeconfig "$KA" apply -f /tmp/application.yaml
+          kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
+      # Stops early when the app stays Degraded; prints the pods that are not ready about every 2 minutes.
+      - name: Wait until Argo CD reports Healthy
+        id: wait
+        if: ${{ env.MODE != 'uninstall' }}
+        env:
+          HEALTH_WAIT_MINUTES: "20"
+          DEGRADED_LIMIT_MINUTES: "5"
+          EXPECTED_REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          set -euo pipefail
+          end=$((SECONDS + HEALTH_WAIT_MINUTES * 60)); degraded_since=""; healthy_since=""; n=0
+          while true; do
+            app=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json || echo '{}')
+            read -r sync health phase rev < <(jq -r '[.status.sync.status, .status.health.status, .status.operationState.phase, .status.operationState.syncResult.revision] | map(. // "-") | join(" ")' <<<"$app")
+            echo "$(date +%T) sync=$sync health=$health operation=$phase"
+            if [ $((n % 6)) = 0 ]; then
+              kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" --no-headers 2>/dev/null \
+                | awk '{split($2,r,"/"); if ($3!="Completed" && ($3!="Running" || r[1]!=r[2])) print "    not ready: "$1" "$2" "$3" restarts="$4}' || true
+            fi
+            n=$((n + 1))
+            [ "$sync $health" = "Synced Healthy" ] && break
+            if [ "$health" = Healthy ]; then
+              healthy_since=${healthy_since:-$SECONDS}
+              # Healthy for 2 minutes and this revision was applied: remaining differences do not block the deployment
+              if [ "$phase" = Succeeded ] && [ "$rev" = "$EXPECTED_REVISION" ] && [ $((SECONDS - healthy_since)) -ge 120 ]; then
+                echo "::warning::Healthy, but Argo CD still reports $sync. Resources that differ from Git:"
+                jq -r '.status.resources[]? | select(.status=="OutOfSync") | "  \(.kind)/\(.name)"' <<<"$app"
+                break
+              fi
+            else healthy_since=""; fi
+            if [ "$health" = Degraded ]; then
+              degraded_since=${degraded_since:-$SECONDS}
+              if [ $((SECONDS - degraded_since)) -ge $((DEGRADED_LIMIT_MINUTES * 60)) ]; then
+                echo "::error::Degraded for $DEGRADED_LIMIT_MINUTES minutes - see the next step for the cause"; exit 1
+              fi
+            else degraded_since=""; fi
+            if [ $SECONDS -ge $end ]; then
+              echo "::error::not Healthy after $HEALTH_WAIT_MINUTES minutes - see the next step for the cause"; exit 1
+            fi
+            sleep 20
+          done
+
+      # Also runs when the workflow is cancelled during the wait. Prints no pod logs (they can contain credentials).
+      - name: Show what is not healthy
+        if: ${{ always() && (steps.wait.outcome == 'failure' || steps.wait.outcome == 'cancelled') }}
+        run: |
+          app=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json || echo '{}')
+          echo "== Argo CD sync operation"
+          jq -r '.status.operationState | "\(.phase // "-"): \(.message // "-")"' <<<"$app"
+          jq -r '.status.conditions[]? | "\(.type): \(.message)"' <<<"$app"
+          echo "== Resources OutOfSync or not healthy"
+          jq -r '.status.resources[]? | select(.status=="OutOfSync" or ((.health.status // "Healthy") != "Healthy")) | "\(.kind)/\(.name): \(.status // "-") \(.health.status // "-") \(.health.message // "")"' <<<"$app"
+          echo "== Containers not ready"
+          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o json | jq -r '.items[] | select(.status.phase != "Succeeded") | .metadata.name as $p
+            | (if .status.containerStatuses == null then "\($p): \(.status.phase) \([.status.conditions[]? | select(.status=="False") | .message // empty] | join("; "))" else empty end),
+              ((.status.initContainerStatuses[]?, .status.containerStatuses[]?) | select(.ready | not)
+              | "\($p)/\(.name): \(.state.waiting.reason // .state.terminated.reason // "running, not ready") restarts=\(.restartCount) last=\(.lastState.terminated.reason // "-") exit=\(.lastState.terminated.exitCode // "-") \(.state.waiting.message // "")")'
+
+      # ------------------------------------------------------------ 7. test
+      - name: Test — every pod ready
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o wide
+          kubectl --kubeconfig "$KT" wait pods -n "$NAMESPACE" --all --for=condition=Ready --timeout=10m --field-selector=status.phase!=Succeeded
+          bad=$(kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o jsonpath='{range .items[*]}{.metadata.name} {range .status.containerStatuses[*]}{.restartCount} {end}{"\n"}{end}' | awk '{s=0; for(i=2;i<=NF;i++) s+=$i; if (s>3) print $1" ("s" restarts)"}')
+          [ -z "$bad" ] || echo "::warning::pods restarting often: $bad"
+      - name: Test — addresses answer over HTTPS
+        if: ${{ env.MODE != 'uninstall' }}
+        run: |
+          fail=0
+          while read -r h; do
+            [ -n "$h" ] || continue
+            code=000
+            for i in $(seq 1 10); do code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$h/" || true); [ "$code" != "000" ] && break; sleep 15; done
+            if [ "$code" = "000" ]; then echo "FAIL https://$h"; fail=1; else echo "ok   https://$h (HTTP $code)"; fi
+          done < /tmp/hosts.txt
+          [ "$fail" = 0 ] || { echo "::error::some addresses do not answer (DNS, ingress or certificate)"; exit 1; }
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          if [ "$MODE" = uninstall ]; then
+            {
+              echo "## Uninstall ${ENVIRONMENT}: Argo CD app \`${APP:-?}\` · release \`${RELEASE:-?}\` (${DESTINATION:-?}/${NS_INPUT:-?})"
+              echo; echo "Status: **${{ job.status }}** · the namespace and database volumes are kept"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "## Deploy ${ENVIRONMENT} (${MODE}): \`${DEPLOY_REF:-?}\` → Argo CD app \`${APP:-?}\` (${DESTINATION:-?}/${NAMESPACE:-?})"
+            echo; echo "Status: **${{ job.status }}** · values files: \`${VALUES:-?}\`"
+            echo "Release: \`${RELEASE:-?}\` · components on: \`${COMPONENTS_ON:-?}\`"
+            echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
