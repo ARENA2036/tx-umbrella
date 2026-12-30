@@ -1,6 +1,9 @@
 .vscode/
 .idea/
 **/*.tgz
+# Argo CD builds only the dependencies of charts/umbrella, so the packages of the nested local charts must be in Git
+!charts/tx-data-provider/charts/*.tgz
+!charts/identity-and-trust-bundle/charts/*.tgz
 Chart.lock
 *.iml
 target/
