@@ -1,0 +1,13 @@
+{
+  "status": "COMPLETE_WITH_BLOCKERS",
+  "computed": "COMPLETE_WITH_BLOCKERS",
+  "agent_status": "COMPLETE_WITH_BLOCKERS",
+  "reasons": [
+    "All 12 planned upgrade changes and 28 values migrations applied; validation passed (helm lint, template, kubeconform) and preservation check found no unplanned changes.",
+    "Open blocker: BPDM 7.x data migration prerequisites (U003).",
+    "Open high items: 13 bpdm settings per values file removed upstream without a proven successor (U006-U017); tractusx-connector 0.13.0 placeholder settings such as participant.contextId left unset (U010).",
+    "Security review: 1 high finding (S001, participant.contextId unset).",
+    "12 blocker/high unresolved item(s)",
+    "1 critical/high security finding(s)"
+  ]
+}
