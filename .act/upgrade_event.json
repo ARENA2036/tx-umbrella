@@ -1,9 +1,6 @@
 {
   "inputs": {
     "target_release": "26.09",
-    "check_mode": "full-path",
-    "deploy_to": "prod-install",
-    "deploy_namespace": "release26-09",
-    "deployment_mode": "isolated-install"
+    "target": "prod"
   }
 }

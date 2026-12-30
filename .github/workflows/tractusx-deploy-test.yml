@@ -1,703 +1,55 @@
-name: Tractus-X release upgrade automation
-run-name: >-
-  ${{ inputs.target_release && format('Tractus-X {0} · {1} · {2}', inputs.deploy_to, inputs.target_release, github.ref_name)
-  || format('Tractus-X upgrade · {0} · {1}', github.ref_name, github.event.head_commit.message) }}
-
-# Upgrades this repository's Helm charts to a Tractus-X release with three Claude agents:
-#   Release Planner (read release notes, plan; summary + status) · Chart Updater (change, validate, repair)
-#   Security Reviewer (risks, read-only)
-# Claude Code is called directly (works on push, workflow_dispatch and act). Three scripts in .github/upgrade are the agents' tools: values_migration.py, validate.sh, upgrade_tools.py.
-# Runs only from an authorized branch. The agents commit and push nothing, deploy nothing; nothing is merged or opened as PR.
-# Optional final job: deploy_to selects staging/prod install, upgrade or uninstall.
-# Install/upgrade use the published result; uninstall skips the agents and requires manual confirmation.
-# The explicit release namespace identifies the installation. No agent deploys or deletes resources.
-# Results: GitHub -> artifact `tractusx-upgrade-<release>` AND the branch upgrade/tractusx-<release> (new, or a new commit on top), pushed by
-#          the last job (no agent in it) when the status is not FAILED. It may START from main or develop, but
-#          never writes to them: no push, no merge, no pull request.
-#          Local act -> uncommitted changes in your working tree, no branch.
-# All URLs and allowed sources are set once in `env:` below; nothing else in the agents or tools is fixed.
-
+name: Tractus-X deployment test (read-only)
 on:
   workflow_dispatch:
     inputs:
       target_release:
-        description: 'Target Tractus-X release (e.g. 26.09). For uninstall, enter the installed release.'
+        description: Existing published release (YY.MM)
         required: true
+        default: '26.09'
         type: string
-      check_mode:
-        description: 'Check mode (e.g. full-path includes skipped releases and their known issues).'
+      target:
+        description: Cluster to test
         required: true
+        default: staging
         type: choice
-        options: [full-path, target-only]
-        default: full-path
-      deploy_to:
-        description: 'Deployment cluster and action (e.g. prod-install, staging-upgrade).'
-        required: true
-        type: choice
-        options: [prod-install, prod-upgrade, prod-uninstall, staging-install, staging-upgrade, staging-uninstall]
-        default: staging-install
-      deploy_namespace:
-        description: 'Kubernetes release namespace (e.g. release26-09). For upgrade/uninstall, enter the existing namespace.'
-        required: true
-        type: string
-      deployment_mode:
-        description: 'isolated-install: new releases get independent ingress hostnames; upgrades retain their existing hostname mode.'
-        required: true
-        type: choice
-        options: [isolated-install]
-        default: isolated-install
-      confirm_uninstall:
-        description: 'UNINSTALL ONLY: type the exact cluster/namespace (e.g. prod/release26-09). Managed resources and data may be deleted.'
+        options: [staging, prod]
+      upgrade_run_id:
+        description: Original upgrade run numeric ID (required for COMPLETE_WITH_BLOCKERS)
         required: false
         type: string
-  # Start from GitHub without the workflow being on the default branch: push any branch with a change to
-  # .act/upgrade_event.json (the release to upgrade to) or to the automation itself (agents, tools, this workflow).
-  # Pushes that change only other files (charts, docs, other workflows) do not start it.
-  push:
-    paths:
-      - '.act/upgrade_event.json'
-      - '.claude/agents/**'
-      - '.github/upgrade/**'
-      - '.github/workflows/tractusx-release-upgrade.yml'
-
-concurrency:
-  group: tractusx-upgrade-${{ github.ref_name }}
-  cancel-in-progress: false
-
-permissions:
-  contents: read
 
 env:
-  CLAUDE_MODEL: claude-sonnet-5-5
   HELM_VERSION: v3.16.4
-  NODE_VERSION: "20"
-  AUTHORIZED_BRANCHES: '^(main|develop|(chore|feature|fix|upgrade)/.+)$'   # branches the run may START from (read only)
-  # ---- settings (the only place with fixed values) -------------------------------------------------
-  CHANGELOG_URL: https://eclipse-tractusx.github.io/blog-changelog          # release notes: <CHANGELOG_URL>/release-YY-MM/
-  HELM_INDEX_URL: https://eclipse-tractusx.github.io/charts/dev/index.yaml  # official Helm repository
-  PROJECT_URL: ${{ github.server_url }}/${{ github.repository }}           # this repository
-  UMBRELLA_CHART: ''                                                        # empty = detected automatically
-  EVIDENCE_PREFIXES: >-
-    https://eclipse-tractusx.github.io/
-    https://github.com/eclipse-tractusx/
-    https://raw.githubusercontent.com/eclipse-tractusx/
-    ${{ github.server_url }}/${{ github.repository }}
-  TOOLS: .github/upgrade
-  AGENT_LOG: |
-    import json, sys
-    for line in sys.stdin:
-        try:
-            m = json.loads(line)
-        except ValueError:
-            print(line, end=""); continue
-        if m.get("type") == "assistant":
-            for c in m.get("message", {}).get("content", []):
-                if c.get("type") == "text" and c["text"].strip():
-                    print("[agent] " + c["text"].strip()[:2000])
-                elif c.get("type") == "tool_use":
-                    i = c.get("input", {})
-                    print("[tool]  " + c["name"] + " " + str(i.get("command") or i.get("file_path") or i.get("url") or i.get("pattern") or "")[:300])
-        elif m.get("type") == "user":
-            for c in (m.get("message", {}).get("content") or []):
-                if isinstance(c, dict) and c.get("is_error"):
-                    print("[denied/error] " + str(c.get("content"))[:300])
-        elif m.get("type") == "result":
-            print(f"[result] {m.get('subtype')} · turns {m.get('num_turns')} · {round((m.get('duration_ms') or 0)/1000)}s")
-            if m.get("is_error"):
-                sys.exit(1)
-  DENY_TOOLS: >-
-    Bash(kubectl:*),Bash(helm install:*),Bash(helm upgrade:*),Bash(helm uninstall:*),
-    Bash(helm rollback:*),Bash(helm test:*),Bash(minikube:*),Bash(kind:*),Bash(k9s:*),
-    Bash(git push:*),Bash(git commit:*),Bash(git reset:*),Bash(git checkout:*),Bash(git switch:*),Bash(rm:*),
-    Bash(curl:*),Bash(wget:*)
+  PROJECT_URL: ${{ github.server_url }}/${{ github.repository }}
 
 jobs:
-  # ===================================================================== 1. start + tools
-  prepare:
-    name: "Start · checks & tools"
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      release: ${{ steps.r.outputs.release }}
-      release_url: ${{ steps.r.outputs.url }}
-      upgrade_dir: docs/upgrade/${{ steps.r.outputs.release }}
-      check_mode: ${{ steps.req.outputs.check_mode }}
-      add_new_components: ${{ steps.req.outputs.add_new_components }}
-      baseline_release: ${{ steps.req.outputs.baseline_release }}
-      umbrella: ${{ steps.u.outputs.umbrella }}
-      deploy_to: ${{ steps.req.outputs.deploy_to }}
-      deploy_namespace: ${{ steps.r.outputs.deploy_namespace }}
-      deployment_mode: ${{ steps.req.outputs.deployment_mode }}
-      operation: ${{ steps.req.outputs.operation }}
-    steps:
-      - name: Guard — authorized source branch (read only; results never go back to it)
-        env:
-          SOURCE_BRANCH: ${{ github.ref_name }}
-        run: |
-          [[ "$SOURCE_BRANCH" =~ $AUTHORIZED_BRANCHES ]] || { echo "::error::Branch '$SOURCE_BRANCH' is not authorized (pattern $AUTHORIZED_BRANCHES)"; exit 1; }
-          echo "Source branch: $SOURCE_BRANCH (authorized)"
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-      - name: Read the request (form inputs, or .act/upgrade_event.json on push)
-        id: req
-        env:
-          EVENT: ${{ github.event_name }}
-          IN_RELEASE: ${{ inputs.target_release }}
-          IN_MODE: ${{ inputs.check_mode }}
-          IN_DEPLOY: ${{ inputs.deploy_to }}
-          IN_NS: ${{ inputs.deploy_namespace }}
-          IN_DEPLOYMENT_MODE: ${{ inputs.deployment_mode }}
-          IN_CONFIRM: ${{ inputs.confirm_uninstall }}
-        run: |
-          set -euo pipefail
-          fail() { echo "::error::$*"; exit 1; }
-          if [ "$EVENT" = push ]; then
-            F=.act/upgrade_event.json
-            jq -e '.inputs | type == "object"' "$F" >/dev/null || fail "$F missing or not valid JSON"
-            IN_RELEASE=$(jq -r '.inputs.target_release // empty' "$F"); IN_MODE=$(jq -r '.inputs.check_mode // empty' "$F")
-            IN_DEPLOY=$(jq -r '.inputs.deploy_to // empty' "$F"); IN_NS=$(jq -r '.inputs.deploy_namespace // empty' "$F")
-            IN_DEPLOYMENT_MODE=$(jq -r '.inputs.deployment_mode // empty' "$F")
-            IN_CONFIRM=""  # uninstall is never authorized by a committed JSON file
-          fi
-          [[ "$IN_RELEASE" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || fail "target_release must have format YY.MM (e.g. 26.09)"
-          IN_MODE=${IN_MODE:-full-path}
-          IN_DEPLOYMENT_MODE=${IN_DEPLOYMENT_MODE:-isolated-install}
-          [[ "$IN_MODE" =~ ^(target-only|full-path)$ ]] || fail "check_mode must be target-only or full-path"
-          [ "$IN_DEPLOYMENT_MODE" = isolated-install ] || fail "deployment_mode must be isolated-install"
-          case "$IN_DEPLOY" in
-            staging-install|staging-upgrade|staging-uninstall|prod-install|prod-upgrade|prod-uninstall)
-              TARGET=${IN_DEPLOY%-*}; OPERATION=${IN_DEPLOY#*-} ;;
-            none|"")
-              [ "$EVENT" = push ] || fail "Select one of the six deployment actions"
-              TARGET=none; OPERATION=plan-only ;;
-            staging|prod) fail "deploy_to now requires an explicit action (e.g. ${IN_DEPLOY}-install or ${IN_DEPLOY}-upgrade); update .act/upgrade_event.json" ;;
-            *) fail "Unknown deployment action" ;;
-          esac
-          if [ "$OPERATION" != plan-only ]; then
-            [[ "$IN_NS" =~ ^release[0-9]{2}-[0-9]{2}$ ]] || fail "deploy_namespace must be explicit, e.g. release26-09"
-          else
-            IN_NS=${IN_NS:-release${IN_RELEASE/./-}}
-            [[ "$IN_NS" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || fail "Invalid namespace"
-          fi
-          if [ "$OPERATION" = install ]; then
-            [ "$IN_NS" = "release${IN_RELEASE/./-}" ] || fail "Install requires the target release namespace"
-          fi
-          if [ "$OPERATION" = uninstall ]; then
-            [ "$EVENT" = workflow_dispatch ] || fail "Uninstall requires manual workflow_dispatch; push and local event files cannot authorize deletion"
-            [ "${IN_CONFIRM:-}" = "$TARGET/$IN_NS" ] || fail "Uninstall confirmation must exactly match $TARGET/$IN_NS"
-          fi
-          { echo "target_release=$IN_RELEASE"; echo "check_mode=$IN_MODE"; echo "add_new_components=true"; echo "baseline_release=auto"
-            echo "deploy_to=$TARGET"; echo "deploy_namespace=$IN_NS"; echo "deployment_mode=$IN_DEPLOYMENT_MODE"; echo "operation=$OPERATION"; } >> "$GITHUB_OUTPUT"
-          echo "request ($EVENT): release=$IN_RELEASE check=$IN_MODE cluster=$TARGET action=$OPERATION namespace=$IN_NS"
-      - name: Guard — agent files and tools present
-        if: ${{ steps.req.outputs.operation != 'uninstall' }}
-        run: |
-          missing=""
-          for f in .claude/agents/00-shared-rules.md .claude/agents/01-release-planner.md .claude/agents/02-chart-updater.md \
-                   .claude/agents/03-security-reviewer.md $TOOLS/values_migration.py $TOOLS/validate.sh $TOOLS/upgrade_tools.py; do
-            [ -f "$f" ] || missing="$missing $f"
-          done
-          [ -z "$missing" ] || { echo "::error::Missing files:$missing"; exit 1; }
-          echo "4 agent files + 3 tools present (OK)"
-      - name: Guard — no uncommitted chart changes
-        if: ${{ steps.req.outputs.operation != 'uninstall' }}
-        run: |
-          dirty=$(git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' \
-                  | grep -vE '^(\.claude/|\.github/upgrade/|\.github/workflows/tractusx-(release-)?upgrade\.yml$|\.act/|docs/upgrade/|\.secrets$|\.gitignore$)|(__pycache__|__MACOSX)/|(^|/)\.DS_Store$' || true)
-          [ -z "$dirty" ] || { echo "::error::Uncommitted changes outside the upgrade tooling. Commit or stash them first:"; echo "$dirty"; exit 1; }
-          echo "No uncommitted chart changes (OK)"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Find the umbrella chart
-        id: u
-        run: |
-          pip install --quiet pyyaml
-          U=$(python3 "$TOOLS/values_migration.py" umbrella)
-          [ -n "$U" ] || { echo "::error::Could not find the umbrella chart — set UMBRELLA_CHART"; exit 1; }
-          echo "umbrella=$U" >> "$GITHUB_OUTPUT"; echo "Umbrella chart: $U"
-      - uses: actions/setup-node@v4
-        if: ${{ steps.req.outputs.operation != 'uninstall' }}
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - uses: azure/setup-helm@v4
-        if: ${{ steps.req.outputs.operation != 'uninstall' }}
-        with:
-          version: ${{ env.HELM_VERSION }}
-      - name: Install Claude Code
-        if: ${{ steps.req.outputs.operation != 'uninstall' }}
-        run: |
-          npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
-          echo "node $(node --version) · $(helm version --short) · claude $(claude --version 2>/dev/null | head -1)"
-      - name: Check the release exists
-        id: r
-        env:
-          REL: ${{ steps.req.outputs.target_release }}
-          NS_IN: ${{ steps.req.outputs.deploy_namespace }}
-          OPERATION: ${{ steps.req.outputs.operation }}
-        run: |
-          [[ "$REL" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "::error::target_release must look like 26.09 (got '$REL')"; exit 1; }
-          URL="$CHANGELOG_URL/release-${REL/./-}/"
-          if [ "$OPERATION" = uninstall ]; then
-            # No release fetch, agents or result branch are needed to uninstall an existing release.
-            echo "release=$REL" >> "$GITHUB_OUTPUT"; echo "url=$URL" >> "$GITHUB_OUTPUT"
-            echo "deploy_namespace=$NS_IN" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CODE=$(curl -sSL -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors --connect-timeout 20 "$URL" || true)
-          case "$CODE" in
-            200) ;;
-            404) echo "::error::No official changelog for $REL at $URL (404)"; exit 1 ;;
-            *)   echo "::warning::Could not reach $URL (network/TLS, code '$CODE') — continuing; the Release Planner will read the page" ;;
-          esac
-          echo "release=$REL" >> "$GITHUB_OUTPUT"; echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "deploy_namespace=${NS_IN:-release${REL/./-}}" >> "$GITHUB_OUTPUT"
-          echo "Release $REL found: $URL"
-
-  # ===================================================================== 2. Release Planner · plan
-  planner:
-    name: "Agent 1 · Release Planner · plan"
-    needs: prepare
-    if: ${{ needs.prepare.outputs.operation != 'uninstall' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      RELEASE: ${{ needs.prepare.outputs.release }}
-      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
-    steps:
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-        with:
-          fetch-depth: 0
-      - uses: azure/setup-helm@v4
-        with:
-          version: ${{ env.HELM_VERSION }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install yq, jq, PyYAML
-        run: |
-          pip install --quiet pyyaml
-          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
-          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_$A" && $S install -m755 /tmp/yq /usr/local/bin/yq; }
-          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
-      - name: Prepare working directory & official Helm repository
-        run: |
-          rm -rf "$UPGRADE_DIR"; mkdir -p "$UPGRADE_DIR"          # never reuse results of earlier runs
-          git rev-parse HEAD > "$UPGRADE_DIR/base-sha.txt"
-          helm repo add tractusx-dev "$(dirname "$HELM_INDEX_URL")" --force-update
-          helm repo update tractusx-dev
-          helm search repo tractusx-dev --versions -o json > "$UPGRADE_DIR/available-charts.json"
-      - name: Run Release Planner (phase plan)
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          AGENT_PROMPT: |
-              You are the Release Planner. Phase: plan.
-              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-              You MUST save <DIR>/release.json, <DIR>/plan.json, <DIR>/plan.md and <DIR>/tasks.json with the Write tool.
-              Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
-        run: |
-          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
-          set -o pipefail
-          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
-            --model ${{ env.CLAUDE_MODEL }} --max-turns 160 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Write(/docs/upgrade/**),Edit(/docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py plan:*),Bash(python3 .github/upgrade/upgrade_tools.py plan-check:*),Bash(python3 .github/upgrade/upgrade_tools.py open-items:*),Bash(helm repo:*),Bash(helm search:*),Bash(helm show:*),Bash(yq:*),Bash(jq:*),Bash(git log:*),Bash(git show:*),Bash(git diff:*)" --disallowedTools "Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
-            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
-      - name: Gate — release read, plan valid, no chart edits
-        run: |
-          echo "files written by the Release Planner:"; ls -1 "$UPGRADE_DIR" | sed 's/^/  /'
-          for f in release.json plan.json; do test -s "$UPGRADE_DIR/$f" || { echo "::error::Release Planner did not write $f"; exit 1; }; done
-          if [ ! -s "$UPGRADE_DIR/tasks.json" ]; then
-            echo "::warning::Release Planner wrote no tasks.json — using a default task list"
-            echo '{"chart_updater":["apply every verified change in plan.json, then validate and repair"],"security_reviewer":["review the change set and the resulting values files"]}' > "$UPGRADE_DIR/tasks.json"
-          fi
-          # fixed step: the standard open items (and plan.md if missing) come from the tools' own results, even if the agent stopped early
-          python3 "$TOOLS/upgrade_tools.py" open-items --dir "$UPGRADE_DIR" --auto
-          # fixed check: planned chart versions that are not in the Tractus-X Helm repository become open items
-          python3 "$TOOLS/upgrade_tools.py" plan-check "$UPGRADE_DIR/plan.json" --release "$RELEASE" --fix-missing-charts >/dev/null || true
-          python3 "$TOOLS/upgrade_tools.py" plan-check "$UPGRADE_DIR/plan.json" --release "$RELEASE"
-          [ "$(jq '.unresolved|length' "$UPGRADE_DIR/plan.json")" != "0" ] || echo "::warning::Release Planner recorded no open items"
-          [ -z "$(git status --porcelain -- charts/)" ] || { echo "::error::Release Planner modified charts/"; exit 1; }
-          echo "planned changes: $(jq '[.changes[]|select(.action!="migrate")]|length' "$UPGRADE_DIR/plan.json") · values migrations: $(jq '[.changes[]|select(.action=="migrate")]|length' "$UPGRADE_DIR/plan.json") · unresolved: $(jq '.unresolved|length' "$UPGRADE_DIR/plan.json")"
-          [ -f "$UPGRADE_DIR/plan.md" ] && cat "$UPGRADE_DIR/plan.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
-        with:
-          name: upgrade-plan
-          path: ${{ env.UPGRADE_DIR }}
-
-  # ===================================================================== 3. Chart Updater
-  updater:
-    name: "Agent 2 · Chart Updater"
-    needs: [prepare, planner]
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    env:
-      RELEASE: ${{ needs.prepare.outputs.release }}
-      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
-    steps:
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          name: upgrade-plan
-          path: ${{ env.UPGRADE_DIR }}
-      - uses: azure/setup-helm@v4
-        with:
-          version: ${{ env.HELM_VERSION }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install yq, jq, kubeconform, PyYAML
-        run: |
-          pip install --quiet pyyaml
-          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
-          command -v yq >/dev/null || { curl -fsSL -o /tmp/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_$A" && $S install -m755 /tmp/yq /usr/local/bin/yq; }
-          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
-          command -v kubeconform >/dev/null || curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-$A.tar.gz" | $S tar -xz -C /usr/local/bin kubeconform
-          echo "K8S_VERSION=$(jq -r '.kubernetes_version // ""' "$UPGRADE_DIR/release.json")" >> "$GITHUB_ENV"
-      - name: Run Chart Updater
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          UPGRADE_DIR: ${{ env.UPGRADE_DIR }}
-          K8S_VERSION: ${{ env.K8S_VERSION }}
-          AGENT_PROMPT: |
-              You are the Chart Updater.
-              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-              Kubernetes version <KUBERNETES_VERSION>: ${{ env.K8S_VERSION }}
-              You MUST save <DIR>/update-result.json with the Write tool.
-              Read .claude/agents/00-shared-rules.md, then .claude/agents/02-chart-updater.md. Follow them exactly.
-        run: |
-          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
-          set -o pipefail
-          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
-            --model ${{ env.CLAUDE_MODEL }} --max-turns 120 --allowedTools "Read,Glob,Grep,Edit(charts/**),Edit(docs/upgrade/**),Write(docs/upgrade/**),Edit(/charts/**),Edit(/docs/upgrade/**),Write(/docs/upgrade/**),WebFetch(domain:eclipse-tractusx.github.io),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),Bash(python3 .github/upgrade/values_migration.py apply:*),Bash(python3 .github/upgrade/upgrade_tools.py:*),Bash(bash .github/upgrade/validate.sh),Bash(helm lint:*),Bash(helm template:*),Bash(helm show:*),Bash(helm dependency:*),Bash(yq:*),Bash(jq:*),Bash(git diff:*),Bash(git show:*)" --disallowedTools "Write(charts/**),${{ env.DENY_TOOLS }}" \
-            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
-      - name: Gate — every planned change applied; only planned changes; final validation
-        if: ${{ always() }}
-        run: |
-          # Safety net: if the Chart Updater stopped early, apply the remaining planned changes (chart versions,
-          # dependency versions, image tags, settings moves). Values already at the target are left alone,
-          # reverted changes are not touched, and a value that differs from the plan is skipped and reported.
-          python3 "$TOOLS/values_migration.py" apply "$UPGRADE_DIR/plan.json"
-          python3 "$TOOLS/upgrade_tools.py" preservation --strict \
-            --base "$(cat "$UPGRADE_DIR/base-sha.txt")" --plan "$UPGRADE_DIR/plan.json" --out "$UPGRADE_DIR/preservation.json"
-          bash "$TOOLS/validate.sh"
-          test -s "$UPGRADE_DIR/update-result.json" || echo '{"validation":"unknown","note":"Chart Updater wrote no update-result.json"}' > "$UPGRADE_DIR/update-result.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: update-result
-          path: ${{ env.UPGRADE_DIR }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: upgraded-charts
-          path: |
-            charts/
-            !charts/**/charts/*.tgz
-
-  # ===================================================================== 4. Security Reviewer
-  security:
-    name: "Agent 3 · Security Reviewer"
-    needs: [prepare, updater]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
-    steps:
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: update-result
-          path: ${{ env.UPGRADE_DIR }}
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: upgraded-charts
-          path: charts
-      - name: Prepare the change set for the review
-        run: |
-          git diff "$(cat "$UPGRADE_DIR/base-sha.txt")" -- charts/ ':!charts/**/charts/*.tgz' > "$UPGRADE_DIR/changes.diff" || true
-          echo "change set: $(grep -c '^diff --git' "$UPGRADE_DIR/changes.diff") file(s)"
-      - name: Snapshot
-        run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.before || true
-      - name: Run Security Reviewer
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          AGENT_PROMPT: |
-              You are the Security Reviewer.
-              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-              The full change set is in <DIR>/changes.diff (read it with the Read tool).
-              You MUST save <DIR>/security-report.json and <DIR>/security-report.md with the Write tool.
-              Read .claude/agents/00-shared-rules.md, then .claude/agents/03-security-reviewer.md. Follow them exactly.
-        run: |
-          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
-          set -o pipefail
-          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
-            --model ${{ env.CLAUDE_MODEL }} --max-turns 80 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Write(/docs/upgrade/**),Edit(/docs/upgrade/**),Bash(git diff:*),Bash(git show:*),Bash(yq:*),Bash(jq:*)" --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),Edit(.github/**),Write(.github/**),${{ env.DENY_TOOLS }}" \
-            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
-      - name: Gate — Security Reviewer wrote only its report
-        run: |
-          git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/sec.after || true
-          bad=$(diff <(sort /tmp/sec.before) <(sort /tmp/sec.after) | sed -n 's/^> [0-9a-f]*  //p' | grep -vxF -e "$UPGRADE_DIR/security-report.json" -e "$UPGRADE_DIR/security-report.md" || true)
-          [ -z "$bad" ] || { echo "::error::Security Reviewer changed other files:"; echo "$bad"; exit 1; }
-          test -s "$UPGRADE_DIR/security-report.json" || { echo "::warning::Security Reviewer wrote no report" >&2; echo '{"findings":[],"missing":true,"note":"Security Reviewer wrote no report"}'; } > "$UPGRADE_DIR/security-report.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: security-report
-          path: ${{ env.UPGRADE_DIR }}/security-report.*
-
-  # ===================================================================== 5. Release Planner · final
-  final:
-    name: "Agent 1 · Release Planner · summary"
-    needs: [prepare, updater, security]
-    if: ${{ always() && needs.updater.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RELEASE: ${{ needs.prepare.outputs.release }}
-      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      UMBRELLA_CHART: ${{ needs.prepare.outputs.umbrella }}
-    steps:
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: update-result
-          path: ${{ env.UPGRADE_DIR }}
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: upgraded-charts
-          path: charts
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: security-report
-          path: ${{ env.UPGRADE_DIR }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install jq, PyYAML
-        run: |
-          pip install --quiet pyyaml
-          A=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/'); S=$(command -v sudo || true)
-          command -v jq >/dev/null || { curl -fsSL -o /tmp/jq "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$A" && $S install -m755 /tmp/jq /usr/local/bin/jq; }
-      - name: Create the Git patch
-        run: |
-          git diff "$(cat "$UPGRADE_DIR/base-sha.txt")" -- charts/ ':(exclude)charts/**/charts/*.tgz' ':(exclude)**/Chart.lock' > "$UPGRADE_DIR/upgrade.patch"
-          git apply --check -R "$UPGRADE_DIR/upgrade.patch" && echo "upgrade.patch: $(wc -l < "$UPGRADE_DIR/upgrade.patch") lines, verified"
-      - name: Snapshot
-        run: git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.before || true
-      - name: Run Release Planner (phase final)
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          AGENT_PROMPT: |
-              You are the Release Planner. Phase: final.
-              Target release <RELEASE>: ${{ needs.prepare.outputs.release }}
-              Release notes <RELEASE_NOTES_URL>: ${{ needs.prepare.outputs.release_url }}
-              All release notes <CHANGELOG_URL>: ${{ env.CHANGELOG_URL }}
-              Helm repository <HELM_REPO_URL>: ${{ env.HELM_INDEX_URL }}
-              Repository <PROJECT_URL>: ${{ env.PROJECT_URL }}
-              Umbrella chart <UMBRELLA_CHART>: ${{ needs.prepare.outputs.umbrella }}
-              Baseline <BASELINE>: ${{ needs.prepare.outputs.baseline_release }}
-              Check mode <CHECK_MODE>: ${{ needs.prepare.outputs.check_mode }}
-              Add new components <ADD_NEW_COMPONENTS>: ${{ needs.prepare.outputs.add_new_components }}
-              Working directory <DIR>: ${{ env.UPGRADE_DIR }}
-              You MUST save <DIR>/summary.md and <DIR>/status.json with the Write tool (save them as files; do not only print them).
-              Read .claude/agents/00-shared-rules.md, then .claude/agents/01-release-planner.md. Follow them exactly.
-        run: |
-          # Claude Code called directly (works for workflow_dispatch, push and local act runs)
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::secret CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
-          set -o pipefail
-          claude -p "$AGENT_PROMPT" --output-format stream-json --verbose \
-            --model ${{ env.CLAUDE_MODEL }} --max-turns 50 --allowedTools "Read,Glob,Grep,Write(docs/upgrade/**),Edit(docs/upgrade/**),Write(/docs/upgrade/**),Edit(/docs/upgrade/**),Bash(git diff:*),Bash(git apply --check:*),Bash(git log:*),Bash(jq:*)" --disallowedTools "WebFetch,Edit(charts/**),Write(charts/**),${{ env.DENY_TOOLS }}" \
-            | python3 -u -c "$AGENT_LOG" || echo "::warning::the agent ended with an error or reached its turn limit - the next check decides"
-      - name: Gate — Release Planner wrote only under the working directory
-        run: |
-          git -c core.quotePath=false status --porcelain --untracked-files=all | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//' | sort -u | while read -r f; do [ -f "$f" ] && md5sum "$f"; done > /tmp/rep.after || true
-          bad=$(diff <(sort /tmp/rep.before) <(sort /tmp/rep.after) | sed -n 's/^> [0-9a-f]*  //p' | grep -v "^$UPGRADE_DIR/" || true)
-          [ -z "$bad" ] || { echo "::error::Release Planner changed files outside $UPGRADE_DIR:"; echo "$bad"; exit 1; }
-          [ -s "$UPGRADE_DIR/summary.md" ] && echo "Release Planner summary: written" || echo "::warning::Release Planner wrote no summary.md — the release notes are built without it"
-      - name: Final status
-        id: status
-        run: |
-          python3 "$TOOLS/upgrade_tools.py" status --dir "$UPGRADE_DIR" | tee /tmp/status.txt
-          python3 "$TOOLS/upgrade_tools.py" release-notes --dir "$UPGRADE_DIR"
-          echo "status=$(jq -r .status "$UPGRADE_DIR/status.json")" >> "$GITHUB_OUTPUT"
-          D="$UPGRADE_DIR"
-          ICON=$(jq -r '{"COMPLETE":"✅","COMPLETE_WITH_BLOCKERS":"⚠️","FAILED":"❌"}[.status] // "❔"' "$D/status.json")
-          {
-            echo "## $ICON Tractus-X $RELEASE upgrade: $(jq -r .status "$D/status.json")"
-            echo
-            echo "| | |"; echo "|---|---|"
-            echo "| Chart versions changed | $(jq '[.changes[]|select(.action=="set" and .status=="applied")]|length' "$D/plan.json") |"
-            echo "| Settings moves in values files | $(jq '[.changes[]|select(.action=="migrate" and .status=="applied")]|length' "$D/plan.json") |"
-            echo "| Checks passed | $(jq '[.checks[]|select(.status=="pass")]|length' "$D/validation.json") / $(jq '.checks|length' "$D/validation.json") |"
-            echo "| Open items (blocker/high) | $(jq '.unresolved|length' "$D/plan.json") ($(jq '[.unresolved[]|select(.severity=="blocker" or .severity=="high")]|length' "$D/plan.json")) |"
-            echo "| Security findings (critical/high) | $(jq '.findings|length' "$D/security-report.json" 2>/dev/null || echo 0) ($(jq '[.findings[]|select(.severity=="critical" or .severity=="high")]|length' "$D/security-report.json" 2>/dev/null || echo 0)) |"
-            echo
-            jq -r '.reasons[]? | "- " + .' "$D/status.json"
-            echo
-            echo "What needs a person: **CHECKS.md** in the result branch or the download. The agents deployed nothing$([ "${{ needs.prepare.outputs.deploy_to }}" != none ] && echo "; the ${{ needs.prepare.outputs.deploy_to }} deploy (namespace \`${{ needs.prepare.outputs.deploy_namespace }}\`) runs after the result branch" || echo ".")"
-            echo
-            cat "$D/RELEASE-NOTES.md"
-          } >> "$GITHUB_STEP_SUMMARY"   # diagrams render here
-      - name: Upload results (release notes, checks, patch, status, changed charts)
-        uses: actions/upload-artifact@v4
-        with:
-          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
-          path: |
-            ${{ env.UPGRADE_DIR }}
-            charts/
-            !charts/**/charts/*.tgz
-      - name: Fail the run if the upgrade FAILED
-        if: ${{ steps.status.outputs.status == 'FAILED' }}
-        run: |
-          echo "::error::TRACTUS-X UPGRADE STATUS: FAILED — see $UPGRADE_DIR/CHECKS.md"; exit 1
-
-  # ===================================================================== 6. result branch (GitHub only, no agent)
-  publish:
-    name: "Create branch · no PR, no merge"
-    needs: [prepare, final]
-    if: ${{ needs.final.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      result_sha: ${{ steps.result.outputs.result_sha }}
-    permissions:
-      contents: write          # only this job, which runs no agent; it pushes one NEW branch and nothing else
-    env:
-      RELEASE: ${{ needs.prepare.outputs.release }}
-      UPGRADE_DIR: ${{ needs.prepare.outputs.upgrade_dir }}
-      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
-    steps:
-      - name: Skip under act (local runs leave the changes in your working tree)
-        if: ${{ env.ACT }}
-        run: echo "local run - no branch is created"
-      - uses: actions/checkout@v4
-        if: ${{ !env.ACT }}
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        if: ${{ !env.ACT }}
-        with:
-          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
-          path: /tmp/result
-      - name: Create or update the result branch and push it
-        id: result
-        if: ${{ !env.ACT }}
-        run: |
-          case "$RESULT_BRANCH" in develop|main|master|*/develop|*/main|*/master) echo "::error::refusing '$RESULT_BRANCH'"; exit 1 ;; esac
-          [[ "$RESULT_BRANCH" == upgrade/tractusx-* ]] || { echo "::error::unexpected branch name '$RESULT_BRANCH'"; exit 1; }
-          RES=$(dirname "$(find /tmp/result -path "*/$UPGRADE_DIR/upgrade.patch" | head -1)")
-          [ -s "$RES/upgrade.patch" ] || { echo "::error::upgrade.patch not found in the results"; exit 1; }
-          BASE=$(cat "$RES/base-sha.txt")
-          STATUS=$(jq -r .status "$RES/status.json")
-          # build the result: the source commit + the upgrade patch + the reports
-          git switch -q --discard-changes --detach "$BASE"
-          git apply --index "$RES/upgrade.patch"
-          mkdir -p "$UPGRADE_DIR"
-          for f in RELEASE-NOTES.md CHECKS.md status.json plan.md security-report.md; do
-            [ -f "$RES/$f" ] && cp "$RES/$f" "$UPGRADE_DIR/"
-          done
-          git add -- "$UPGRADE_DIR"
-          TREE=$(git write-tree)
-          # one branch per release: new branch from the source commit, or a new commit on top of the existing one
-          if git fetch -q origin "refs/heads/$RESULT_BRANCH:refs/remotes/origin/$RESULT_BRANCH" 2>/dev/null; then
-            PARENT=$(git rev-parse "origin/$RESULT_BRANCH"); WHAT="updated"
-            if [ "$(git rev-parse "$PARENT^{tree}")" = "$TREE" ]; then
-              echo "result_sha=$PARENT" >> "$GITHUB_OUTPUT"
-              echo "Result branch $RESULT_BRANCH already has exactly this result - nothing to push"
-              echo "## Result branch: \`$RESULT_BRANCH\` - unchanged (same result as before)" >> "$GITHUB_STEP_SUMMARY"; exit 0
-            fi
-          else
-            PARENT=$BASE; WHAT="created"
-          fi
-          MSG=$(printf '%s\n\n%s\n%s' "chore: upgrade Helm charts to Tractus-X $RELEASE ($STATUS)" \
-            "Run ${{ github.run_number }} of the Tractus-X release upgrade workflow. Source: ${{ github.ref_name }} @ $BASE." \
-            "Release notes and open items: $UPGRADE_DIR/RELEASE-NOTES.md and $UPGRADE_DIR/CHECKS.md. Not merged.")
-          COMMIT=$(GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
-                   GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
-                   git commit-tree "$TREE" -p "$PARENT" -m "$MSG")
-          echo "files changed by this run:"; git diff --name-only "$PARENT" "$COMMIT" | sed 's/^/  /'
-          # push exactly this one branch, fast-forward only (no force); the push fails if someone else changed it meanwhile
-          git push origin "$COMMIT:refs/heads/$RESULT_BRANCH"
-          echo "result_sha=$COMMIT" >> "$GITHUB_OUTPUT"
-          URL="${{ github.server_url }}/${{ github.repository }}/tree/$RESULT_BRANCH"
-          { echo "## Result branch: [\`$RESULT_BRANCH\`]($URL) ($WHAT)"; echo;
-            echo "Status **$STATUS**. No pull request was created and nothing was merged. Read \`$UPGRADE_DIR/CHECKS.md\` before you use it."; } >> "$GITHUB_STEP_SUMMARY"
-          echo "$WHAT $RESULT_BRANCH ($STATUS): $URL"
-
-  # ===================================================================== 7. optional: deploy the result branch through Argo CD (no agent)
   deploy:
-    name: "Deploy, Test or Uninstall"
-    needs: [prepare, final, publish]
-    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.operation == 'uninstall' || (needs.publish.result == 'success' && needs.prepare.outputs.deploy_to != 'none')) }}
+    name: Test existing release deployment (no writes)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: arena-${{ needs.prepare.outputs.deploy_to }}   # Existing secrets and reviewers, if configured
+    environment: arena-${{ inputs.target }}
     concurrency:
-      group: tractusx-release-cluster-${{ needs.prepare.outputs.deploy_to }}
+      group: tractusx-release-cluster-${{ inputs.target }}
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
     env:
-      TARGET: ${{ needs.prepare.outputs.deploy_to }}
-      REQUESTED_DEPLOY_MODE: ${{ needs.prepare.outputs.deployment_mode }}
-      OPERATION: ${{ needs.prepare.outputs.operation }}
-      CONFIRM_UNINSTALL: ${{ inputs.confirm_uninstall }}
-      EVENT: ${{ github.event_name }}
-      RELEASE: ${{ needs.prepare.outputs.release }}
-      RESULT_BRANCH: upgrade/tractusx-${{ needs.prepare.outputs.release }}
-      PUBLISHED_SHA: ${{ needs.publish.outputs.result_sha }}
-      NAMESPACE: ${{ needs.prepare.outputs.deploy_namespace }}
-      CHART_PATH: ${{ needs.prepare.outputs.umbrella }}
-      ARGO_WAIT_MINUTES: "30"
+      TARGET: ${{ inputs.target }}
+      REQUESTED_DEPLOY_MODE: isolated-install
+      OPERATION: install
+      VALIDATE_ONLY: 'true'
+      EVENT: workflow_dispatch
+      RELEASE: ${{ inputs.target_release }}
+      RESULT_BRANCH: upgrade/tractusx-${{ inputs.target_release }}
+      CHART_PATH: charts/umbrella
     steps:
+      - name: Validate test inputs
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE" =~ ^[0-9]{2}\.(0[1-9]|1[0-2])$ ]] || { echo "::error::Invalid release format"; exit 1; }
+          echo "NAMESPACE=release${RELEASE/./-}" >> "$GITHUB_ENV"
       - name: Skip under act (local runs do not deploy)
         if: ${{ env.ACT }}
         run: echo "local run - nothing is deployed"
@@ -724,7 +76,16 @@ jobs:
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.PUBLISHED_SHA }}
+          ref: ${{ env.RESULT_BRANCH }}
+          persist-credentials: false
+      - name: Pin the existing release branch for this test
+        if: ${{ !env.ACT }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "PUBLISHED_SHA=$SHA" >> "$GITHUB_ENV"
+          echo "Testing commit $SHA"
       - uses: azure/setup-helm@v4
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         with:
@@ -994,127 +355,6 @@ jobs:
                   out.write(f"{key}={value}\n")
           print(f"Verified {target}: {mode} application {app}; project {project_name}; cluster {destination}; namespace {namespace}")
           PY_DISCOVERY
-      - name: Uninstall only the verified release application
-        if: ${{ !env.ACT && env.OPERATION == 'uninstall' }}
-        run: |
-          set -euo pipefail
-          # No Helm uninstall, namespace deletion, secret deletion, or agent tools.
-          # Argo CD handles only its own resources via its existing foreground finalizer.
-          python3 - <<'PY_UNINSTALL'
-          import json
-          import os
-          import re
-          import subprocess
-          import time
-          from pathlib import Path
-
-          def fail(message):
-              raise SystemExit("::error::" + message)
-
-          def kube(config, *args, body=None):
-              # Do not log manifests, credentials or command output on errors.
-              p = subprocess.run(["kubectl", "--kubeconfig", config, "--request-timeout=30s", *args],
-                                 input=body, capture_output=True, text=True, timeout=40)
-              if p.returncode:
-                  fail("Kubernetes request failed (" + args[0] + "). Inspect the selected application before retrying; no force deletion is used.")
-              return p.stdout
-
-          def main():
-              target, namespace, app = (os.environ[k] for k in ("TARGET", "NAMESPACE", "APP"))
-              ka, kt = os.environ["KA"], os.environ["KT"]
-              release = os.environ["RELEASE"].replace(".", "-")
-              if (os.environ.get("EVENT") != "workflow_dispatch" or os.environ.get("OPERATION") != "uninstall"
-                      or os.environ.get("CONFIRM_UNINSTALL") != target + "/" + namespace
-                      or target not in {"staging", "prod"} or not re.fullmatch(r"release[0-9]{2}-[0-9]{2}", namespace)
-                      or not re.fullmatch(r"[0-9]{2}-[0-9]{2}", release)
-                      or app not in {"tx-umbrella-" + namespace, "tx-umbrella-" + target + "-" + namespace}):
-                  fail("Uninstall authorization or release identity is invalid.")
-              def destination_matches(other):
-                  dest = (other.get("spec") or {}).get("destination") or {}
-                  return (dest.get("name") == os.environ["DESTINATION"] or
-                          str(dest.get("server", "")).rstrip("/") in {os.environ["TARGET_SERVER"], os.environ["ARGO_SERVER"]})
-
-              apps = json.loads(kube(ka, "-n", "argocd", "get", "applications", "-o", "json"))["items"]
-              selected = [a for a in apps if a.get("metadata", {}).get("name") == app]
-              if len(selected) != 1:
-                  fail("The selected Application does not exist exactly once.")
-              obj = selected[0]
-              meta, spec, status = obj.get("metadata", {}), obj.get("spec", {}), obj.get("status", {})
-              labels, source = meta.get("labels", {}), spec.get("source", {})
-              uid, rv = meta.get("uid"), meta.get("resourceVersion")
-              if (not uid or uid != os.environ["APP_UID"] or not rv or meta.get("deletionTimestamp")
-                      or meta.get("ownerReferences") or spec.get("sources") or not destination_matches(obj)
-                      or spec.get("destination", {}).get("namespace") != namespace
-                      or str(source.get("repoURL", "")).rstrip("/").removesuffix(".git") != os.environ["PROJECT_URL"].rstrip("/").removesuffix(".git")
-                      or source.get("path") != os.environ["CHART_PATH"] or spec.get("project") != os.environ["ARGO_PROJECT"]
-                      or labels.get("app.kubernetes.io/managed-by") != "github-actions"
-                      or labels.get("app.kubernetes.io/name") != "tx-umbrella"
-                      or labels.get("app.kubernetes.io/component") != target
-                      or labels.get("tractusx.arena2036.de/release") != release):
-                  fail("Application ownership, release or destination changed. No deletion performed.")
-              if meta.get("finalizers") != ["resources-finalizer.argocd.argoproj.io"]:
-                  fail("Expected the existing foreground Argo CD resource finalizer; review deletion manually.")
-              if obj.get("operation") or (status.get("operationState") or {}).get("phase") in {"Running", "Terminating"}:
-                  fail("An Application operation is in progress. Wait before uninstalling.")
-              if any(c.get("type") in {"SharedResourceWarning", "ComparisonError", "InvalidSpecError", "UnknownError"}
-                     for c in status.get("conditions") or []):
-                  fail("Application has shared resources or an unresolved comparison error. Review manually.")
-              resources = status.get("resources") or []
-              if not resources:
-                  fail("Argo CD did not report a managed resource inventory. Review manually before deleting.")
-              def key(r):
-                  return (r.get("group", ""), r.get("kind", ""), r.get("namespace", ""), r.get("name", ""))
-              owned = {key(r) for r in resources}
-              for other in apps:
-                  if other.get("metadata", {}).get("name") == app or not destination_matches(other):
-                      continue
-                  if (other.get("spec", {}).get("destination", {}).get("namespace") == namespace
-                          or owned.intersection(key(r) for r in other.get("status", {}).get("resources") or [])):
-                      fail("Another Application claims the namespace or a managed resource. No deletion performed.")
-              # Never remove a namespace or a cluster-wide/shared object through this workflow.
-              for group, kind, ns, name in sorted(owned):
-                  if (ns != namespace or kind in {"Namespace", "Application", "ApplicationSet", "AppProject"}
-                          or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", kind) or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", name)
-                          or (group and not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", group))):
-                      fail("Cluster-wide or out-of-namespace resource requires manual review: " + kind + "/" + name)
-                  identifier = kind.lower() + ("." + group if group else "")
-                  live = kube(kt, "-n", namespace, "get", identifier, name, "--ignore-not-found", "-o", "json")
-                  if not live.strip():
-                      continue
-                  metadata = json.loads(live).get("metadata") or {}
-                  if metadata.get("namespace") != namespace:
-                      fail("A live resource is outside the release namespace: " + kind + "/" + name)
-                  tracking = (metadata.get("annotations") or {}).get("argocd.argoproj.io/tracking-id", "")
-                  instance = (metadata.get("labels") or {}).get("app.kubernetes.io/instance", "")
-                  expected = app + ":" + group + "/" + kind + ":" + namespace + "/" + name
-                  if (tracking and tracking != expected) or (not tracking and instance != app):
-                      fail("Cannot prove ownership of live resource " + kind + "/" + name + "; review manually.")
-              # Explicit typed confirmation covers deletion of managed resources,
-              # potentially including managed PVCs. The namespace is not deleted.
-              print(f"Verified uninstall: {target}/{namespace}, release {release}, application {app}; {len(owned)} resource references checked.")
-              route = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/" + app
-              options = {"apiVersion":"v1", "kind":"DeleteOptions", "preconditions":{"uid":uid,"resourceVersion":rv}, "propagationPolicy":"Foreground"}
-              # Kubernetes preconditions reject concurrent Application replacement or changes.
-              kube(ka, "delete", "--raw", route, "-f", "-", body=json.dumps(options))
-              deadline = time.monotonic() + 1200
-              while time.monotonic() < deadline:
-                  remaining = kube(ka, "-n", "argocd", "get", "application", app, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}").strip()
-                  if not remaining:
-                      with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as out:
-                          out.write(f"## Uninstalled {target}/{namespace}\n\nArgo CD application `{app}` removed. Namespace and unmanaged resources were not explicitly deleted. Managed data may have been deleted.\n")
-                      print("Argo CD Application removed; no explicit namespace deletion was requested.")
-                      return
-                  if remaining != uid:
-                      fail("The Application name was reused during deletion. Inspect manually.")
-                  time.sleep(10)
-              fail("Argo CD deletion did not finish in 20 minutes. Inspect the Application and its finalizer; do not force delete.")
-
-          if __name__ == "__main__":
-              try:
-                  main()
-              except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
-                  fail("Uninstall could not finish safely. Inspect the selected Application before retrying.")
-          PY_UNINSTALL
       - name: Verify the release is ready and pin the validated revision
         if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
@@ -1135,14 +375,23 @@ jobs:
             *) fail "Upgrade status is not deployable: $STATUS" ;;
           esac
           SHA=$(git rev-parse HEAD)
-          [[ "$PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$SHA" = "$PUBLISHED_SHA" ] || fail "Checkout is not the exact chart commit published by this run."
+          [[ "$PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$SHA" = "$PUBLISHED_SHA" ] || fail "Checkout differs from the pinned test commit."
           { echo "SCOPED_REVIEW_REQUIRED=$SCOPED"; echo "DEPLOY_REVISION=$SHA"; } >> "$GITHUB_ENV"
+      - name: Require original upgrade run ID for blocked releases
+        if: ${{ !env.ACT && env.SCOPED_REVIEW_REQUIRED == 'true' }}
+        env:
+          ORIGINAL_RUN_ID: ${{ inputs.upgrade_run_id }}
+        run: |
+          [[ "$ORIGINAL_RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::Enter the original upgrade workflow run ID (numeric ID from its URL)."; exit 1; }
       - uses: actions/download-artifact@v4
-        name: Read structured upgrade findings from this run
+        name: Read structured upgrade findings from the original upgrade run
         if: ${{ !env.ACT && env.OPERATION == 'install' && env.SCOPED_REVIEW_REQUIRED == 'true' }}
         with:
-          name: tractusx-upgrade-${{ needs.prepare.outputs.release }}
+          name: tractusx-upgrade-${{ inputs.target_release }}
           path: ${{ runner.temp }}/tx-deploy-review
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.upgrade_run_id }}
+          repository: ${{ github.repository }}
       - name: Prepare the component-aware fresh-install gate
         if: ${{ !env.ACT && env.OPERATION == 'install' && env.SCOPED_REVIEW_REQUIRED == 'true' }}
         run: |
@@ -1176,51 +425,58 @@ jobs:
               return current
 
           def clearly_disabled_components(chart, effective, rendered):
-              # Do not infer enabled status from arbitrary booleans. Recognize a
-              # direct Helm dependency with an explicit false condition, and
-              # corroborate that it produced no templates in the actual render.
-              chart_meta = yaml.safe_load((chart / "Chart.yaml").read_text()) or {}
-              deps = chart_meta.get("dependencies") or []
-              if not isinstance(deps, list):
-                  fail("Invalid umbrella dependency metadata.")
-              other_deps = set()
-              for other in Path("charts").glob("*/Chart.yaml"):
-                  if other.resolve() == (chart / "Chart.yaml").resolve():
-                      continue
-                  data = yaml.safe_load(other.read_text()) or {}
-                  for dep in data.get("dependencies") or []:
-                      other_deps.update(dep_names(dep))
-              sources = [line.strip().casefold().split("/") for line in rendered.splitlines()
-                         if line.startswith("# Source: ")]
-              # A missing source inventory is not proof that a dependency is disabled.
-              if not sources:
+              # Prove disabled dependencies through the reachable local chart graph.
+              # An explicitly disabled parent disables its children even when their
+              # individual defaults are true. Canonical names shared by active aliases
+              # are never considered disabled.
+              root = Path("charts").resolve()
+              sources = {part.casefold() for line in rendered.splitlines()
+                         if line.startswith("# Source: ")
+                         for part in re.findall(r"(?:^|/)charts/([^/]+)", line[len("# Source: "):])}
+              if not any(line.startswith("# Source: ") for line in rendered.splitlines()):
                   fail("Helm render has no source markers; cannot scope blockers safely.")
-              enabled_or_unknown, disabled = set(), set()
-              for dep in deps:
-                  names = dep_names(dep)
-                  condition = dep.get("condition", "")
-                  # Only one plain condition path is accepted automatically.
-                  # More complex tags/conditions require human review.
-                  if (not names or not isinstance(condition, str)
-                          or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", condition)
-                          or not condition.endswith(".enabled") or dep.get("tags")
-                          or value_at(effective, condition) is not False):
-                      enabled_or_unknown.update(names)
-                      continue
-                  # Alias and canonical chart names must both be absent from
-                  # every rendered chart path; never defer an active alias.
-                  if any(names.intersection(parts) for parts in sources):
-                      enabled_or_unknown.update(names)
-                      continue
-                  disabled.update(names)
-              return disabled - enabled_or_unknown - other_deps
+              disabled, active = set(), set()
+
+              def walk(directory, values, ancestor_disabled=False, stack=()):
+                  directory = directory.resolve()
+                  if not directory.is_relative_to(root) or directory in stack:
+                      fail("Invalid or cyclic local chart dependency.")
+                  meta = yaml.safe_load((directory / "Chart.yaml").read_text()) or {}
+                  deps = meta.get("dependencies") or []
+                  if not isinstance(deps, list):
+                      fail("Invalid chart dependency metadata.")
+                  for dep in deps:
+                      names = dep_names(dep)
+                      key = dep.get("alias") or dep.get("name")
+                      if not names or not isinstance(key, str):
+                          fail("Invalid dependency name.")
+                      condition = dep.get("condition", "")
+                      proven_false = (isinstance(condition, str)
+                                      and bool(re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", condition))
+                                      and condition.endswith(".enabled") and not dep.get("tags")
+                                      and value_at(values, condition) is False)
+                      off = ancestor_disabled or proven_false
+                      (disabled if off else active).update(names)
+                      repo = str(dep.get("repository", ""))
+                      if repo.startswith("file://"):
+                          child = (directory / repo[7:]).resolve()
+                          if not child.is_relative_to(root) or not (child / "Chart.yaml").is_file():
+                              fail("Cannot verify a local chart dependency.")
+                          child_meta = yaml.safe_load((child / "Chart.yaml").read_text()) or {}
+                          if child_meta.get("name") != dep.get("name") or str(child_meta.get("version")) != str(dep.get("version")):
+                              fail("Local chart dependency version or name does not match the chart metadata.")
+                          child_values = values.get(key, {}) if isinstance(values, dict) else {}
+                          walk(child, child_values if isinstance(child_values, dict) else {}, off, stack + (directory,))
+
+              walk(chart, effective)
+              return disabled - active - sources
 
           def review(effective, chart, rendered, connector_keys=None, connector_versions=None):
               release, target = os.environ["RELEASE"], os.environ["TARGET"]
               if os.environ.get("OPERATION") != "install" or os.environ.get("ISOLATED_HOSTS") != "true":
                   fail("Component-scoped review applies only to fresh isolated installations.")
               root = Path(os.environ["RUNNER_TEMP"]) / "tx-deploy-review"
-              # The artifact is from the current workflow run, not arbitrary
+              # The artifact is from the selected original upgrade run, not arbitrary
               # files committed to the branch. Match its status to the pinned checkout.
               suffix = ("docs", "upgrade", release)
               matches = [p for p in root.rglob("status.json") if tuple(p.parent.parts[-3:]) == suffix]
@@ -1461,8 +717,46 @@ jobs:
           set -euo pipefail
           umask 077
           [ -f "$CHART_PATH/$VALUES" ] || { echo "::error::Target values file is missing"; exit 1; }
-          for c in $(ls -d charts/*/ | sed 's#/$##'); do [ "$c" = "$CHART_PATH" ] || helm dependency build "$c" >/dev/null 2>&1 || true; done
-          helm dependency build "$CHART_PATH"
+          # Register repositories and build only this chart's local dependency graph, bottom-up.
+          python3 -m pip install --quiet PyYAML==6.0.2
+          python3 - <<'PY_BUILD_CHARTS'
+          import os, subprocess
+          import yaml
+          from pathlib import Path
+          root = Path("charts").resolve()
+          seen, stack, order, repos = set(), set(), [], set()
+          def visit(p):
+              p = p.resolve()
+              if not p.is_relative_to(root) or p in stack:
+                  raise SystemExit("::error::Invalid or cyclic local chart dependency")
+              if p in seen:
+                  return
+              stack.add(p)
+              meta = yaml.safe_load((p / "Chart.yaml").read_text()) or {}
+              deps = meta.get("dependencies") or []
+              for d in deps:
+                  repo = str(d.get("repository", ""))
+                  if repo.startswith("file://"):
+                      visit(p / repo[7:])
+                  elif repo.startswith("https://"):
+                      repos.add(repo)
+              stack.remove(p)
+              seen.add(p)
+              if deps:
+                  order.append(p)
+          visit(Path(os.environ["CHART_PATH"]))
+          def run(args):
+              p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              if p.returncode:
+                  raise SystemExit("::error::Helm dependency preparation failed: " + args[1] + " " + args[-1])
+          for i, repo in enumerate(sorted(repos)):
+              run(["helm", "repo", "add", "tx-deploy-" + str(i), repo, "--force-update"])
+          if repos:
+              run(["helm", "repo", "update"])
+          for chart in order:
+              run(["helm", "dependency", "build", str(chart)])
+              print("Built dependencies: " + chart.name)
+          PY_BUILD_CHARTS
           python3 -m pip install --quiet PyYAML==6.0.2
           python3 - <<'PY_ISOLATE'
           import base64
@@ -1706,6 +1000,96 @@ jobs:
               return overlay, changes
 
 
+          def safe_setting_path(path):
+              # Report setting names only, never the values or arbitrary map keys.
+              return ".".join(p if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", p) else "<key>" for p in path)
+
+
+          OLD_CREDENTIAL_KEYS = {"TX_IAM_IATP_CREDENTIALSERVICE_URL", "TX_EDC_IAM_IATP_CREDENTIALSERVICE_URL"}
+          NEW_CREDENTIAL_KEY = "TX_EDC_IAM_DCP_CREDENTIALSERVICE_URL"
+
+
+          def public_connector_credential_url(path, value):
+              # The connector's credential SERVICE endpoint is a public URL,
+              # not a credential. Only the exact existing EDC environment
+              # setting and HTTPS target-environment /api endpoint are allowed.
+              # Do not exempt generic "credential", "url" or "secret" keys.
+              if (len(path) < 4 or path[-4] != "tractusx-connector"
+                      or path[-3] not in {"controlplane", "dataplane"}
+                      or path[-2] != "env" or path[-1] not in OLD_CREDENTIAL_KEYS | {NEW_CREDENTIAL_KEY}):
+                  return False
+              if not isinstance(value, str):
+                  return False
+              match = re.fullmatch(r"https://([a-z0-9.-]+)/api/?", value)
+              return bool(match and HOST.fullmatch(match.group(1)))
+
+
+          def connector_runtime_delta(selected, effective, context_expected, versions, context_module):
+              # Official 0.13 migration guide: tx.edc.iam.dcp.credentialservice.url
+              # replaces the IATP runtime setting. Preserve the environment URL,
+              # never invent one or copy any credentials.
+              # https://github.com/eclipse-tractusx/tractusx-edc/blob/main/docs/migration/2026_06-Version_0.12.x_0.13.x.md
+              get, put = context_module["get"], context_module["put"]
+              delta, expected = {}, {}
+              if not versions or any(not re.fullmatch(r"0\.13\.\d+", v) for v in versions):
+                  return delta, expected
+              for path in sorted(context_expected):
+                  for plane in ("controlplane", "dataplane"):
+                      field = path + (plane, "env")
+                      env = get(effective, field) or {}
+                      explicit = get(selected, field) or {}
+                      if not isinstance(env, dict) or not isinstance(explicit, dict):
+                          fail("Unsupported connector env shape at " + safe_setting_path(field))
+                      keys = OLD_CREDENTIAL_KEYS | {NEW_CREDENTIAL_KEY}
+                      supplied = {k: v for k, v in explicit.items() if k in keys and v is not None}
+                      legacy = {k: v for k, v in env.items() if k in OLD_CREDENTIAL_KEYS and v is not None}
+                      if not supplied and not legacy:
+                          continue
+                      candidates = list(supplied.values()) if supplied else list(legacy.values())
+                      if not supplied and env.get(NEW_CREDENTIAL_KEY):
+                          candidates.append(env[NEW_CREDENTIAL_KEY])
+                      if not candidates or any(not isinstance(v, str) or not public_connector_credential_url(field + (NEW_CREDENTIAL_KEY,), v) for v in candidates):
+                          fail("Invalid or unverified connector credential-service URL: " + safe_setting_path(field))
+                      if len(set(candidates)) != 1:
+                          fail("Conflicting old and new connector credential-service URL settings: " + safe_setting_path(field))
+                      value = candidates[0]
+                      if legacy or NEW_CREDENTIAL_KEY in supplied:
+                          put(delta, field + (NEW_CREDENTIAL_KEY,), value)
+                          for key in legacy:
+                              # Helm coalescing removes null keys from explicit values.
+                              # Verify below that no obsolete env entry survives rendering.
+                              put(delta, field + (key,), None)
+                          expected[field] = value
+              return delta, expected
+
+
+          def verify_connector_runtime(rendered, expected, mapping, context_module):
+              if not expected:
+                  return
+              by_instance = {}
+              for field, url in expected.items():
+                  by_instance.setdefault(field[:-2], []).append(url)
+              pattern = host_pattern({k for k, v in mapping.items() if k != v})
+              observed = {p: [] for p in by_instance}
+              for document in re.split(r"(?m)^---[ \t]*$", rendered):
+                  paths = context_module["chart_paths"](document)
+                  for instance in paths.intersection(by_instance):
+                      obj = yaml.safe_load(document)
+                      if not isinstance(obj, dict) or obj.get("kind") not in {"Deployment", "StatefulSet"}:
+                          continue
+                      pod = (obj.get("spec") or {}).get("template", {}).get("spec", {})
+                      for container in pod.get("containers") or []:
+                          for item in container.get("env") or []:
+                              if item.get("name") in OLD_CREDENTIAL_KEYS:
+                                  fail("The obsolete connector credential-service environment variable still renders: " + safe_setting_path(instance))
+                              if item.get("name") == NEW_CREDENTIAL_KEY:
+                                  observed[instance].append(item.get("value"))
+              for instance, urls in by_instance.items():
+                  want = [pattern.sub(lambda m: mapping[m.group(0).lower()], u) if pattern else u for u in urls]
+                  if len(observed[instance]) < len(want) or set(observed[instance]) != set(want):
+                      fail("Rendered connector credential-service URLs do not match the selected environment: " + safe_setting_path(instance))
+              print("Verified migrated DCP credential-service runtime URLs for all configured connector instances.")
+
           def check_overlay_no_credentials(node, path=()):
               # An Argo CD valuesObject is visible to application readers. Do not
               # duplicate an inline credential into it just to rewrite a list.
@@ -1713,18 +1097,40 @@ jobs:
                   env_name = node.get("name")
                   if isinstance(env_name, str) and SENSITIVE_KEY.search(env_name.replace("_", "").replace("-", "")):
                       if isinstance(node.get("value"), str) and node["value"]:
-                          fail("An affected Helm list contains an inline credential; configure a secret reference before isolated deployment.")
+                          fail("An affected Helm list contains an inline credential at " + safe_setting_path(path + ("value",)) + "; configure a secret reference before isolated deployment.")
                   for key, value in node.items():
+                      field = path + (str(key),)
                       normalized = re.sub(r"[^a-zA-Z0-9]", "", str(key))
                       if (isinstance(value, str) and value and SENSITIVE_KEY.search(normalized)
-                              and not normalized.lower().endswith(("name", "ref", "path"))):
-                          fail("The generated overlay would copy an inline credential. Use an existing Secret reference instead.")
-                      check_overlay_no_credentials(value, path + (str(key),))
+                              and not normalized.lower().endswith(("name", "ref", "path"))
+                              and not public_connector_credential_url(field, value)):
+                          fail("The generated overlay would copy an inline credential or unverified credential endpoint at " + safe_setting_path(field) + ". Use an existing Secret reference for credentials or verify the public HTTPS endpoint.")
+                      check_overlay_no_credentials(value, field)
               elif isinstance(node, list):
                   for index, value in enumerate(node):
                       check_overlay_no_credentials(value, path + (str(index),))
               elif isinstance(node, str) and SENSITIVE_TEXT.search(node):
-                  fail("The generated overlay may contain credential material; refusing to publish it in Argo CD.")
+                  fail("The generated overlay may contain credential material at " + safe_setting_path(path) + "; refusing to publish it in Argo CD.")
+
+
+          def verify_portal_seed_bpns(docs, effective, context_module):
+              # The 0.13 connector participant.id is a DID; the Portal
+              # business_partner_number fields must use participant.bpnl.
+              get = context_module["get"]
+              seed = ("portal", "backend", "portalmigrations", "seeding", "seedTestData", "enabled")
+              if get(effective, ("portal", "enabled")) is not True or get(effective, seed) is not True:
+                  return
+              cards = [d for d in docs if d.get("kind") == "ConfigMap" and (d.get("metadata") or {}).get("name") == "portal-testdata"]
+              if len(cards) != 1:
+                  fail("Expected one Portal test-data ConfigMap; check the seed configuration.")
+              companies = json.loads((cards[0].get("data") or {}).get("companies.test.json", "[]"))
+              if not isinstance(companies, list) or not companies:
+                  fail("Portal test-data company list is missing.")
+              for entry in companies:
+                  bpn = entry.get("business_partner_number") if isinstance(entry, dict) else None
+                  if not isinstance(bpn, str) or not re.fullmatch(r"BPN[LAS][A-Z0-9]{12}", bpn):
+                      fail("Portal seeding contains a missing or invalid business-partner number. Apply the chart compatibility patch (participant.bpnl, not participant.id).")
+              print("Verified Portal seed business-partner numbers (values hidden).")
 
 
           def scalar_strings(node):
@@ -1851,16 +1257,87 @@ jobs:
                           fail("Cluster-level resource already exists outside the new application: " + identity(doc))
 
 
-          def check_dns(mapping):
-              for old, new in sorted(mapping.items()):
+          def check_cluster_prerequisites(docs, kt):
+              # Validate the actual selected environment's issuer/storage names
+              # against the target cluster. Do not guess or replace their names.
+              wanted = set()
+              for doc in docs:
+                  kind = doc.get("kind")
+                  spec = doc.get("spec") or {}
+                  if kind == "Ingress":
+                      annotations = (doc.get("metadata") or {}).get("annotations") or {}
+                      issuer = annotations.get("cert-manager.io/cluster-issuer")
+                      if issuer:
+                          wanted.add(("clusterissuer.cert-manager.io", issuer))
+                  claims = [spec] if kind == "PersistentVolumeClaim" else []
+                  if kind == "StatefulSet":
+                      claims += [v.get("spec") or {} for v in spec.get("volumeClaimTemplates") or []]
+                  for claim in claims:
+                      storage = claim.get("storageClassName")
+                      if storage:
+                          wanted.add(("storageclass.storage.k8s.io", storage))
+              failures = []
+              for resource, name in sorted(wanted):
+                  if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", name):
+                      fail("Invalid issuer or storage class name in rendered configuration.")
+                  proc = subprocess.run(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get",
+                                         resource, name, "--ignore-not-found", "-o", "name"],
+                                        capture_output=True, text=True, timeout=30)
+                  if proc.returncode:
+                      failures.append("Unable to verify " + resource + "/" + name + " (read access or API required)")
+                      continue
+                  if not proc.stdout.strip():
+                      failures.append("Missing " + resource + "/" + name)
+                      continue
+                  print("Verified cluster prerequisite: " + resource + "/" + name)
+              if failures:
+                  fail("; ".join(failures))
+
+
+          def check_dns(mapping, final=None, existing=None):
+              # A newly enabled component may never have had an old DNS record.
+              # Its new DNS must still point at an independently observed target
+              # ingress IP, or the original target host's resolved ingress IP.
+              def ips(host):
                   try:
-                      old_ips = {i[4][0] for i in socket.getaddrinfo(old, 443, type=socket.SOCK_STREAM)}
-                      new_ips = {i[4][0] for i in socket.getaddrinfo(new, 443, type=socket.SOCK_STREAM)}
+                      return {i[4][0] for i in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
                   except OSError:
-                      fail("DNS resolution missing for " + new + " or its original target endpoint " + old
-                           + ". Configure the release DNS records or wildcard DNS before retrying.")
-                  if not old_ips.intersection(new_ips):
-                      fail("DNS for " + new + " does not resolve to the existing target ingress address. Verify routing before retrying.")
+                      return set()
+              def ingress_class(doc):
+                  return ((doc.get("spec") or {}).get("ingressClassName")
+                          or ((doc.get("metadata") or {}).get("annotations") or {}).get("kubernetes.io/ingress.class"))
+              class_addresses = {}
+              for doc in existing or []:
+                  if doc.get("kind") != "Ingress":
+                      continue
+                  cls = ingress_class(doc)
+                  if not cls or not any(HOST.fullmatch(h) for h in ingress_hosts([doc])):
+                      continue
+                  for item in (doc.get("status") or {}).get("loadBalancer", {}).get("ingress") or []:
+                      if item.get("ip"):
+                          class_addresses.setdefault(cls, set()).add(item["ip"])
+                      if item.get("hostname"):
+                          class_addresses.setdefault(cls, set()).update(ips(item["hostname"]))
+              target_classes = {}
+              for doc in final or []:
+                  if doc.get("kind") == "Ingress":
+                      for host in ingress_hosts([doc]):
+                          target_classes.setdefault(host, set()).add(ingress_class(doc))
+              failures = []
+              for old, new in sorted(mapping.items()):
+                  old_ips, new_ips = ips(old), ips(new)
+                  if not new_ips:
+                      failures.append("DNS resolution missing for " + new + ". Configure the release DNS record or wildcard DNS.")
+                      continue
+                  if old_ips.intersection(new_ips):
+                      continue
+                  cls = target_classes.get(new, set())
+                  if len(cls) == 1 and None not in cls and class_addresses.get(next(iter(cls)), set()).intersection(new_ips):
+                      print("Verified new DNS against existing target ingress load balancer for " + new)
+                      continue
+                  failures.append("DNS for " + new + " cannot be matched to the original target endpoint or a verified target ingress load balancer")
+              if failures:
+                  fail("; ".join(failures))
 
 
           def main():
@@ -1918,8 +1395,11 @@ jobs:
                       fail("Application identity changed during connector review.")
                   previous_values = (prior.get("spec", {}).get("source", {}).get("helm", {}).get("valuesObject") or {})
               identity_delta, context_expected, connector_versions = context_module["plan"](effective, base_text, previous_values)
+              runtime_delta, runtime_expected = connector_runtime_delta(selected, effective, context_expected, connector_versions, context_module)
+              context_module["merge"](effective, runtime_delta)
               host_delta, changed = build_overlay(effective, mapping, namespace)
               overlay = dtr_delta
+              context_module["merge"](overlay, runtime_delta)
               context_module["merge"](overlay, host_delta)
               context_module["merge"](overlay, identity_delta)
               check_overlay_no_credentials(overlay)
@@ -1933,20 +1413,42 @@ jobs:
               command(["helm", "lint", str(chart), "-f", str(values), "-f", str(overlay_path)], "Isolated Helm lint")
               final_text = command(helm + [str(chart)] + args, "Isolated Helm render")
               final = manifests(final_text)
-              verify_dtr_ingress(final_text, dtr_expected, mapping)
-              proven_keys, proven_versions = context_module["verify"](final_text, context_expected, connector_versions)
+              # Collect independent read-only preflight failures in one run.
+              # Nothing is applied unless every required check succeeds.
+              errors = []
+              def attempt(label, callback):
+                  try:
+                      return callback()
+                  except SystemExit as exc:
+                      message = str(exc).removeprefix("::error::")
+                      errors.append(label)
+                      print("::error::" + label + ": " + message)
+                      return None
+
+              attempt("DTR ingress", lambda: verify_dtr_ingress(final_text, dtr_expected, mapping))
+              attempt("Connector runtime", lambda: verify_connector_runtime(final_text, runtime_expected, mapping, context_module))
+              attempt("Portal seeding", lambda: verify_portal_seed_bpns(final, effective, context_module))
+              context_proof = attempt("Connector identity", lambda: context_module["verify"](final_text, context_expected, connector_versions))
+              proven_keys, proven_versions = context_proof if context_proof is not None else (set(), set())
               if os.environ.get("SCOPED_REVIEW_REQUIRED") == "true":
                   review_module = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "tx-component-review.py"))
-                  review_module["review"](effective, chart, final_text, proven_keys, proven_versions)
-                  with Path(os.environ["GITHUB_ENV"]).open("a") as env_file:
-                      env_file.write("SCOPED_REVIEW_PASSED=true\n")
-              existing = json.loads(command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get", "ingress", "-A", "-o", "json"],
-                                            "Read existing ingress hosts", 30))["items"]
-              validate_rendered(final, mapping, namespace, existing)
-              verify_cluster_scope(final, kt, namespace, app)
+                  before = len(errors)
+                  attempt("Applicable upgrade findings", lambda: review_module["review"](effective, chart, final_text, proven_keys, proven_versions))
+                  if len(errors) == before:
+                      with Path(os.environ["GITHUB_ENV"]).open("a") as env_file:
+                          env_file.write("SCOPED_REVIEW_PASSED=true\n")
+              existing_text = attempt("Existing ingress inventory", lambda: command(["kubectl", "--kubeconfig", kt, "--request-timeout=20s", "get", "ingress", "-A", "-o", "json"],
+                                                                                   "Read existing ingress hosts", 30))
+              existing = json.loads(existing_text)["items"] if existing_text else []
+              if existing_text:
+                  attempt("Ingress and namespace isolation", lambda: validate_rendered(final, mapping, namespace, existing))
+              attempt("Cluster resource scope", lambda: verify_cluster_scope(final, kt, namespace, app))
+              attempt("Cluster prerequisites", lambda: check_cluster_prerequisites(final, kt))
               for old, new in sorted(mapping.items()):
                   print(f"Isolated endpoint: {old} -> {new}")
-              check_dns(mapping)
+              attempt("Release DNS", lambda: check_dns(mapping, final, existing))
+              if errors:
+                  fail("Preflight blocked: " + ", ".join(errors) + ". Review all errors above; no cluster modifications were made by the validation step.")
               Path("/tmp/rendered.yaml").write_text(final_text)
               Path("/tmp/hosts.txt").write_text("\n".join(sorted(mapping.values())) + "\n")
               print(f"Validated {len(final)} rendered resources with {changed} isolated Helm value changes and {len(mapping)} environment endpoints.")
@@ -1964,8 +1466,46 @@ jobs:
         run: |
           set -euo pipefail
           [ -f "$CHART_PATH/$VALUES" ] || { echo "::error::$CHART_PATH/$VALUES not found on $RESULT_BRANCH"; exit 1; }
-          for c in $(ls -d charts/*/ | sed 's#/$##'); do [ "$c" = "$CHART_PATH" ] || helm dependency build "$c" >/dev/null 2>&1 || true; done
-          helm dependency build "$CHART_PATH"
+          # Register repositories and build only this chart's local dependency graph, bottom-up.
+          python3 -m pip install --quiet PyYAML==6.0.2
+          python3 - <<'PY_BUILD_CHARTS'
+          import os, subprocess
+          import yaml
+          from pathlib import Path
+          root = Path("charts").resolve()
+          seen, stack, order, repos = set(), set(), [], set()
+          def visit(p):
+              p = p.resolve()
+              if not p.is_relative_to(root) or p in stack:
+                  raise SystemExit("::error::Invalid or cyclic local chart dependency")
+              if p in seen:
+                  return
+              stack.add(p)
+              meta = yaml.safe_load((p / "Chart.yaml").read_text()) or {}
+              deps = meta.get("dependencies") or []
+              for d in deps:
+                  repo = str(d.get("repository", ""))
+                  if repo.startswith("file://"):
+                      visit(p / repo[7:])
+                  elif repo.startswith("https://"):
+                      repos.add(repo)
+              stack.remove(p)
+              seen.add(p)
+              if deps:
+                  order.append(p)
+          visit(Path(os.environ["CHART_PATH"]))
+          def run(args):
+              p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              if p.returncode:
+                  raise SystemExit("::error::Helm dependency preparation failed: " + args[1] + " " + args[-1])
+          for i, repo in enumerate(sorted(repos)):
+              run(["helm", "repo", "add", "tx-deploy-" + str(i), repo, "--force-update"])
+          if repos:
+              run(["helm", "repo", "update"])
+          for chart in order:
+              run(["helm", "dependency", "build", str(chart)])
+              print("Built dependencies: " + chart.name)
+          PY_BUILD_CHARTS
           # components exactly as the values file switches them. Settings that name a release namespace
           # (key nameSpace/namespace with a value like release25-09) are pointed at the deploy namespace.
           yq -r '.. | select(tag == "!!str") | select((path | .[-1]) == "nameSpace" or (path | .[-1]) == "namespace")
@@ -1994,7 +1534,7 @@ jobs:
             fail "The application selected for upgrade is no longer accessible"
           elif kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" >/dev/null 2>&1; then
             if [ "${ISOLATED_HOSTS:-false}" = true ]; then
-              used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets,daemonsets,jobs,cronjobs,pods,services,persistentvolumeclaims,ingresses -n "$NAMESPACE" -o name | wc -l)
+              used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets,daemonsets,jobs,cronjobs,pods,services,persistentvolumeclaims,ingresses,configmaps,secrets -n "$NAMESPACE" -o name | awk '$0 != "configmap/kube-root-ca.crt" && $0 != "configmap/openshift-service-ca.crt" {n++} END {print n+0}')
             else
               used=$(kubectl --kubeconfig "$KT" get deployments,statefulsets -n "$NAMESPACE" -o name | wc -l)
             fi
@@ -2012,172 +1552,21 @@ jobs:
             fail "these addresses are already in use on $TARGET - deploying here would clash with the running install. Use a separate values file with non-conflicting hosts or select the intended release namespace"
           fi
           echo "safety checks passed: namespace free or own app, project $ARGO_PROJECT allows $DESTINATION/$NAMESPACE, $(wc -l < /tmp/hosts.txt) addresses free"
-      - name: Namespace and image pull secret
-        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
-        env:
-          HBR_USERNAME: ${{ secrets.HBR_USERNAME }}
-          HBR_PASSWORD: ${{ secrets.HBR_PASSWORD }}
+      - name: Preflight complete — no cluster changes
+        if: ${{ !env.ACT && env.OPERATION != 'uninstall' && env.VALIDATE_ONLY == 'true' }}
         run: |
-          set -euo pipefail
-          # Reuse an existing registry secret; create one only if the
-          # rendered charts need it and Harbor is uniquely identifiable.
-          existing=$(kubectl --kubeconfig "$KT" get namespace "$NAMESPACE" --ignore-not-found -o name)
-          secret_type=""
-          if [ -n "$existing" ]; then
-            secret_type=$(kubectl --kubeconfig "$KT" -n "$NAMESPACE" get secret "$PULL_SECRET_NAME" --ignore-not-found -o jsonpath='{.type}')
-          fi
-          create=false
-          if grep -Fq "$PULL_SECRET_NAME" /tmp/rendered.yaml; then
-            if [ -n "$secret_type" ]; then
-              [ "$secret_type" = kubernetes.io/dockerconfigjson ] || { echo "::error::Existing pull secret has an unexpected type"; exit 1; }
-              echo "Using existing $PULL_SECRET_NAME"
-            else
-              [ -n "${HBR_USERNAME:-}" ] && [ -n "${HBR_PASSWORD:-}" ] || { echo "::error::Existing Harbor credentials are unavailable"; exit 1; }
-              # Only infer a registry from actual rendered container image references.
-              mapfile -t registries < <(yq -r '.. | select(tag == "!!map") | select(has("image")) | .image | select(tag == "!!str")' /tmp/rendered.yaml \
-                | awk -F/ 'NF>1 && $1 ~ /^([a-z0-9-]+\.)*harbor([.-][a-z0-9-]+)+(:[0-9]+)?$/ {print $1}' | sort -u)
-              [ "${#registries[@]}" -eq 1 ] || { echo "::error::Cannot identify a unique Harbor registry from rendered images. No credentials were sent."; exit 1; }
-              REGISTRY_SERVER="${registries[0]}"
-              grep -Fq "$REGISTRY_SERVER" "$CHART_PATH/$VALUES" || { echo "::error::Harbor registry is not explicitly present in the environment values file"; exit 1; }
-              create=true
-            fi
-          fi
-          kubectl --kubeconfig "$KT" create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl --kubeconfig "$KT" apply -f -
-          if [ "$create" = true ]; then
-            kubectl --kubeconfig "$KT" create secret docker-registry "$PULL_SECRET_NAME" --docker-server="$REGISTRY_SERVER"               --docker-username="$HBR_USERNAME" --docker-password="$HBR_PASSWORD" -n "$NAMESPACE" --dry-run=client -o yaml               | kubectl --kubeconfig "$KT" apply -f -
-            echo "pull secret $PULL_SECRET_NAME created in $NAMESPACE"
-          fi
-      - name: Apply the Argo CD Application
-        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
-        run: |
-          set -euo pipefail
-          umask 077
-          A=/tmp/application.yaml
-          cat > "$A" <<EOF
-          apiVersion: argoproj.io/v1alpha1
-          kind: Application
-          metadata:
-            name: $APP
-            namespace: argocd
-            labels:
-              app.kubernetes.io/name: tx-umbrella
-              app.kubernetes.io/component: $TARGET
-              app.kubernetes.io/managed-by: github-actions
-              tractusx.arena2036.de/release: "${RELEASE/./-}"
-            finalizers:
-              - resources-finalizer.argocd.argoproj.io
-          spec:
-            project: $ARGO_PROJECT
-            source:
-              repoURL: https://github.com/${{ github.repository }}.git
-              targetRevision: ${DEPLOY_REVISION:-$RESULT_BRANCH}
-              path: $CHART_PATH
-              helm:
-                releaseName: $RELNAME
-                valueFiles:
-                  - $VALUES
-                parameters: []
-            destination:
-              name: $DESTINATION
-              namespace: $NAMESPACE
-            syncPolicy:
-              automated:
-                prune: $PRUNE
-                selfHeal: true
-              syncOptions:
-                - CreateNamespace=true
-                - PruneLast=true
-            revisionHistoryLimit: 3
-          EOF
-          if [ "${ISOLATED_HOSTS:-false}" = true ]; then
-            # The exact same minimal values overlay was linted and rendered.
-            # Do not log the overlay or the full Application specification.
-            yq -i '.metadata.labels."tractusx.arena2036.de/isolated-hosts" = "true" |
-              .spec.source.helm.valuesObject = load("/tmp/tx-isolated-overrides.json") |
-              .spec.source.helm.skipCrds = true |
-              .spec.syncPolicy.automated.prune = false |
-              .spec.syncPolicy.syncOptions += ["FailOnSharedResource=true"]' "$A"
-            echo "Applying isolated Argo CD application $APP to $NAMESPACE at revision $DEPLOY_REVISION"
-          else
-            while IFS='=' read -r k v; do
-              [ -n "$k" ] && K="$k" V="$v" yq -i '.spec.source.helm.parameters += [{"name": strenv(K), "value": strenv(V), "forceString": true}]' "$A"
-            done < /tmp/ns-params.txt
-            echo "Argo CD Application:"; cat "$A"
-          fi
-          if [ "$OPERATION" = install ]; then
-            # A create (not apply) cannot adopt an application that appeared after discovery.
-            kubectl --kubeconfig "$KA" create --dry-run=server -f "$A" >/dev/null
-            kubectl --kubeconfig "$KA" create -f "$A"
-          else
-            # Preserve the selected Application's identity; a resourceVersion
-            # precondition rejects concurrent edits and cannot create an app.
-            CURRENT=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o json)
-            [ "$(jq -r .metadata.uid <<< "$CURRENT")" = "$APP_UID" ] || { echo "::error::Application identity changed"; exit 1; }
-            jq -e --arg app "$APP" --arg ns "$NAMESPACE" --arg dest "$DESTINATION" --arg server "$TARGET_SERVER" --arg argo "$ARGO_SERVER" --arg project "$ARGO_PROJECT" --arg path "$CHART_PATH" --arg repo "$PROJECT_URL" --arg target "$TARGET" --arg previous "$APP_PREVIOUS_RELEASE" --arg isolated "$ISOLATED_HOSTS" '(.metadata.deletionTimestamp == null) and ((.metadata.ownerReferences // []) | length == 0) and .metadata.name == $app and .metadata.labels["app.kubernetes.io/managed-by"] == "github-actions" and .metadata.labels["app.kubernetes.io/name"] == "tx-umbrella" and .metadata.labels["app.kubernetes.io/component"] == $target and .metadata.labels["tractusx.arena2036.de/release"] == $previous and ((.metadata.labels["tractusx.arena2036.de/isolated-hosts"] // "false") == $isolated) and .spec.project == $project and .spec.destination.namespace == $ns and (.spec.destination.name == $dest or .spec.destination.server == $server or .spec.destination.server == $argo) and .spec.source.path == $path and ((.spec.source.repoURL | rtrimstr("/") | rtrimstr(".git")) == $repo) and ((.spec.sources // []) | length == 0)' <<< "$CURRENT" >/dev/null || { echo "::error::Application ownership or destination changed after discovery"; exit 1; }
-            RV=$(jq -er .metadata.resourceVersion <<< "$CURRENT")
-            # Update only our source, sync policy and release label; keep unrelated app settings.
-            yq -o=json "$A" | jq --arg rv "$RV" '{metadata:{resourceVersion:$rv,labels:.metadata.labels},spec:{source:.spec.source,syncPolicy:.spec.syncPolicy,revisionHistoryLimit:.spec.revisionHistoryLimit}}' > /tmp/tx-app-patch.json
-            # JSON merge patch replaces arrays, but absent map keys would survive.
-            # Replace the Helm and sync options intentionally via a JSON patch.
-            jq -n --arg rv "$RV" --arg uid "$APP_UID" --slurpfile p /tmp/tx-app-patch.json '[{op:"test",path:"/metadata/uid",value:$uid},{op:"test",path:"/metadata/resourceVersion",value:$rv},{op:"replace",path:"/spec/source",value:$p[0].spec.source},{op:"add",path:"/spec/syncPolicy",value:$p[0].spec.syncPolicy},{op:"add",path:"/spec/revisionHistoryLimit",value:$p[0].spec.revisionHistoryLimit},{op:"add",path:"/metadata/labels/tractusx.arena2036.de~1release",value:$p[0].metadata.labels["tractusx.arena2036.de/release"]}]' > /tmp/tx-app-json-patch.json
-            kubectl --kubeconfig "$KA" -n argocd patch application "$APP" --type=json --patch-file /tmp/tx-app-json-patch.json --dry-run=server >/dev/null
-            kubectl --kubeconfig "$KA" -n argocd patch application "$APP" --type=json --patch-file /tmp/tx-app-json-patch.json
-          fi
-          kubectl --kubeconfig "$KA" -n argocd annotate application "$APP" argocd.argoproj.io/refresh=hard --overwrite
-      - name: Wait until Argo CD reports Synced and Healthy
-        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
-        run: |
-          set -euo pipefail
-          end=$((SECONDS + ARGO_WAIT_MINUTES * 60)); errs=0
-          while true; do
-            S=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{.status.sync.status} {.status.health.status}')
-            echo "$(date +%T) $S"
-            C=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}' 2>/dev/null | grep -i error || true)
-            # an Argo CD error can be short (e.g. right after a cluster token change or cache reset): stop only if it stays ~1 minute
-            if [ -n "$C" ]; then
-              errs=$((errs + 1)); echo "::warning::Argo CD reports an error (check $errs of 4): $(echo "$C" | head -1 | cut -c1-300)"
-              if [ "$errs" -ge 4 ]; then
-                echo "::error::Argo CD still reports: $C"
-                echo "$C" | grep -q 'system:unauthenticated' && echo "::error::Argo CD cannot log in to cluster $DESTINATION - its cluster credentials (token) in Argo CD are missing or expired. Fix: renew the token for $DESTINATION in Argo CD (Settings -> Clusters), click Invalidate Cache, then re-run this job."
-                exit 1
-              fi
-              sleep 20; continue
-            fi
-            errs=0
-            if [ "$S" = "Synced Healthy" ]; then
-              actual=$(kubectl --kubeconfig "$KA" -n argocd get application "$APP" -o jsonpath='{.status.sync.revision}')
-              [ "$actual" != "$DEPLOY_REVISION" ] || break
-            fi
-            if [ $SECONDS -ge $end ]; then
-              echo "::error::not Synced/Healthy after $ARGO_WAIT_MINUTES minutes. Resources that are not healthy:"
-              kubectl --kubeconfig "$KA" -n argocd get application "$APP" \
-                -o jsonpath='{range .status.resources[?(@.health.status!="Healthy")]}{.kind}/{.name}: {.health.status} {.health.message}{"\n"}{end}' || true
-              exit 1
-            fi
-            sleep 20
-          done
-      - name: Test — every pod ready, addresses answer over HTTPS
-        if: ${{ !env.ACT && env.OPERATION != 'uninstall' }}
-        run: |
-          kubectl --kubeconfig "$KT" get pods -n "$NAMESPACE" -o wide
-          kubectl --kubeconfig "$KT" wait pods -n "$NAMESPACE" --all --for=condition=Ready --timeout=10m --field-selector=status.phase!=Succeeded
-          fail=0
-          while read -r h; do
-            [ -n "$h" ] || continue
-            code=000
-            for i in $(seq 1 10); do code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$h/" || true); [ "$code" != "000" ] && break; sleep 15; done
-            if [ "$code" = "000" ]; then echo "FAIL https://$h"; fail=1; else echo "ok   https://$h (HTTP $code)"; fi
-          done < /tmp/hosts.txt
-          [ "$fail" = 0 ] || { echo "::error::some addresses do not answer (DNS, ingress or certificate)"; exit 1; }
+          echo "Preflight passed for $TARGET/$NAMESPACE. No namespace, Secret or Argo CD Application was created or changed."
+          echo "## Preflight passed — no deployment was performed" >> "$GITHUB_STEP_SUMMARY"
       - name: Summary
         if: ${{ always() && !env.ACT && env.OPERATION != 'uninstall' }}
         run: |
           {
-            echo "## Deploy to $TARGET: \`$RESULT_BRANCH\` → \`${DESTINATION:-?}/$NAMESPACE\` (${{ job.status }})"
+            echo "## Deploy/preflight to $TARGET: \`$RESULT_BRANCH\` → \`${DESTINATION:-?}/$NAMESPACE\` (${{ job.status }})"
             echo; echo "Argo CD app \`${APP:-?}\` · project \`${ARGO_PROJECT:-?}\` · release \`${RELNAME:-?}\` · values \`${VALUES:-?}\` (components as the values file sets them)"
+            echo; echo "Preflight only: **${VALIDATE_ONLY:-false}**"
             echo; echo "Isolated environment endpoints: **${ISOLATED_HOSTS:-false}** · mode: \`${DEPLOY_MODE:-?}\`"
             echo; echo "### Addresses"; sed 's#^#- https://#' /tmp/hosts.txt 2>/dev/null || true
-            echo; echo "Remove it using the matching uninstall action and manual confirmation; never delete the whole namespace automatically."
+            echo; echo "Read-only test; no deployment or uninstall is available in this workflow."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Clean up temporary kubeconfigs
         if: ${{ always() && !env.ACT }}
