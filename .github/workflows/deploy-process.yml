@@ -207,7 +207,7 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Validated chart revision: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
 
-  validate_components:
+  dataspace_components:
     name: 02 · Validate ${{ matrix.label }}
     needs: plan
     if: ${{ !endsWith(inputs.environment, '-uninstall') }}
@@ -250,9 +250,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    needs: [plan, validate_components]
+    needs: [plan, dataspace_components]
     # Uninstall has no component matrix. Never deploy if a validation failed or a run was cancelled.
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.validate_components.result == 'success' || (endsWith(inputs.environment, '-uninstall') && needs.validate_components.result == 'skipped')) }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.dataspace_components.result == 'success' || (endsWith(inputs.environment, '-uninstall') && needs.dataspace_components.result == 'skipped')) }}
     name: "03 · ${{ endsWith(inputs.environment, '-uninstall') && 'Uninstall' || 'Deploy & report' }} · ${{ inputs.environment }} · ${{ endsWith(inputs.environment, '-uninstall') && inputs.namespace || inputs.deploy_branch || github.ref_name }}"
     runs-on: ubuntu-latest
     timeout-minutes: 60
