@@ -1,6 +1,8 @@
 {
+  "ref": "refs/heads/chore/tractusx-release-upgrade-automation",
+  "run": 1,
   "inputs": {
     "target_release": "26.09",
-    "target": "prod"
+    "check_mode": "target-only"
   }
 }
