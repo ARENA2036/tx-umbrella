@@ -1,0 +1,12 @@
+{
+  "status": "COMPLETE_WITH_BLOCKERS",
+  "computed": "COMPLETE_WITH_BLOCKERS",
+  "agent_status": "COMPLETE_WITH_BLOCKERS",
+  "reasons": [
+    "All planned changes applied (C001-C016, M001-M028); no unplanned changes; validation passed (helm lint, template, kubeconform) with no failures; patch present and reversible.",
+    "High open items remain: bpdm 7.2.0 removed settings without successor (U007-U009, U011-U017), tractusx-connector 0.13.0 placeholder settings (U010), bpdm country catalogue data check (U002).",
+    "Security report: 1 high finding (S008, plain-text credentials in values-prod.yaml, pre-existing).",
+    "12 blocker/high unresolved item(s)",
+    "1 critical/high security finding(s)"
+  ]
+}
